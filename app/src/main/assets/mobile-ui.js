@@ -19,7 +19,7 @@
     settings: "设置"
   };
   const FACTOR_MODE_STORAGE_KEY = "uma-seed-mobile-factor-mode";
-  const APP_VERSION = "0.1.55";
+  const APP_VERSION = "0.1.56";
   const PROJECT_URL = "https://github.com/yyahz/umamusume-seed-searcher-android";
   const VERSION_SOURCE_URL = `${PROJECT_URL.replace("https://github.com", "https://raw.githubusercontent.com")}/main/app/build.gradle`;
   const BWIKI_URL = "https://wiki.biligame.com/umamusume/";
@@ -28,8 +28,6 @@
   let activePage = "roles";
   let hintOverlayOpen = false;
   let beforeHints = "roles";
-  let rolePage = 0;
-  let applyScheduled = false;
   let awaitingResults = false;
   let factorEntryMode = loadFactorEntryMode();
   let activeFactorTier = "1";
@@ -195,31 +193,6 @@
   function findTouch(event, inputId, changed = false) {
     const touches = changed ? event.changedTouches : event.touches;
     return [...touches].find((touch) => `touch-${touch.identifier}` === inputId) || null;
-  }
-
-  function updateRolePagination(ui, reset = false) {
-    if (!ui) return;
-    const catalog = ui.root.getElementById("role-catalog");
-    const shell = ui.root.getElementById("role-catalog-shell");
-    if (!catalog || !shell) return;
-    const options = [...catalog.querySelectorAll(".role-option")];
-    const pageSize = 4;
-    const pageCount = Math.max(1, Math.ceil(options.length / pageSize));
-    if (reset) rolePage = 0;
-    rolePage = Math.min(pageCount - 1, Math.max(0, rolePage));
-    const start = rolePage * pageSize;
-    options.forEach((option, index) => {
-      option.hidden = index < start || index >= start + pageSize;
-    });
-
-    let controls = shell.querySelector(".mobile-role-pagination");
-    if (!controls) {
-      controls = document.createElement("div");
-      controls.className = "mobile-role-pagination";
-      catalog.after(controls);
-    }
-    controls.hidden = options.length <= pageSize;
-    controls.innerHTML = `<button type="button" data-role-page="previous" ${rolePage === 0 ? "disabled" : ""}>上一组</button><span>第 ${rolePage + 1} / ${pageCount} 组</span><button type="button" data-role-page="next" ${rolePage >= pageCount - 1 ? "disabled" : ""}>下一组</button>`;
   }
 
   function updateRecognitionPagination(ui, reset = false) {
@@ -479,7 +452,8 @@
       empty.dataset.mobileSection = "results";
       ui.body.appendChild(empty);
     }
-    const statusText = ui.root.getElementById("status")?.textContent.trim() || "";
+    const status = ui.root.getElementById("status");
+    const statusText = status?.textContent.trim() || "";
     const progress = awaitingResults ? statusText.match(/(\d+)\/(\d+)/) : null;
     const current = Number(progress?.[1]) || 0;
     const total = Number(progress?.[2]) || 0;
@@ -488,11 +462,24 @@
     if (awaitingResults) {
       const planName = statusText.match(/正在搜索“(.+?)”/)?.[1] || "正在准备查询计划";
       const candidateCount = Number(statusText.match(/已收集\s*(\d+)\s*位候选/)?.[1]);
-      empty.innerHTML = `<div class="mobile-search-head">${ICONS.results}<h2>正在寻找合适种马</h2><strong>${total ? `${current} / ${total}` : "准备中"}</strong></div><div class="mobile-search-progress" role="progressbar" aria-label="搜索进度 ${current} / ${total || 1}" aria-valuemin="0" aria-valuemax="${total || 1}" aria-valuenow="${current}"><span style="width:${percent}%"></span></div><div class="mobile-search-meta"><span data-mobile-search-plan></span><span data-mobile-search-count></span></div>`;
+      let bar = empty.querySelector(".mobile-search-progress");
+      if (!bar) {
+        empty.innerHTML = `<div class="mobile-search-head">${ICONS.results}<h2>正在寻找合适种马</h2><strong></strong></div><div class="mobile-search-progress" role="progressbar" aria-label="搜索进度" aria-valuemin="0"><span></span></div><div class="mobile-search-meta"><span data-mobile-search-plan></span><span data-mobile-search-count></span></div>`;
+        bar = empty.querySelector(".mobile-search-progress");
+      }
+      empty.querySelector("strong").textContent = total ? `${current} / ${total}` : "准备中";
+      bar.setAttribute("aria-valuemax", String(total || 1));
+      bar.setAttribute("aria-valuenow", String(current));
+      bar.firstElementChild.style.width = `${percent}%`;
       empty.querySelector("[data-mobile-search-plan]").textContent = planName === "正在准备查询计划" ? planName : `当前：${planName}`;
       empty.querySelector("[data-mobile-search-count]").textContent = Number.isFinite(candidateCount) ? `${candidateCount} 位候选` : "等待候选";
     } else {
-      empty.innerHTML = `${ICONS.results}<h2>还没有推荐结果</h2><p>先在“因子”中选择条件、确认星级并开始搜索。</p>`;
+      const failed = status?.classList.contains("error");
+      const noMatch = status?.classList.contains("success") && statusText.startsWith("没有找到");
+      const title = failed ? "搜索未完成" : noMatch ? "没有匹配的候选" : "还没有推荐结果";
+      empty.innerHTML = `${ICONS.results}<h2>${title}</h2><p></p>`;
+      empty.querySelector("p").textContent = failed || noMatch
+        ? statusText : "先在“因子”中选择条件、确认星级并开始搜索。";
     }
   }
 
@@ -598,12 +585,8 @@
   };
 
   function mapSections(ui) {
-    const sections = [...ui.body.children].filter((element) => element.classList.contains("section"));
-    const contentSections = sections.filter((section) => !section.hasAttribute("data-mobile-empty-results"));
-    const roleSection = contentSections[0];
-    const prioritySection = contentSections[1];
-    const factorSection = contentSections[2];
-    const settingsSection = contentSections[3];
+    const [roleSection, prioritySection, factorSection, settingsSection] =
+      ui.body.querySelectorAll(":scope > [data-seed-control]");
     const resultsSection = ui.root.getElementById("results-section");
 
     if (roleSection) {
@@ -636,9 +619,6 @@
     if (resultsSection) resultsSection.dataset.mobileSection = "results";
 
     ensureEmptyResults(ui, Boolean(resultsSection));
-    ensureAppSettingsSection(ui);
-    ensureDataStatementSection(ui);
-    updateRolePagination(ui);
     updateNavigation(ui);
   }
 
@@ -799,44 +779,40 @@
       :host([data-mobile-ui="true"]) .role-catalog { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
       :host([data-mobile-ui="true"]) #body > .section[data-mobile-section="roles"]:first-child .section-head { margin-bottom:8px; }
       :host([data-mobile-ui="true"]) #body > .section[data-mobile-section="roles"]:first-child .helper { display:none; }
-      :host([data-mobile-ui="true"]) .role-tools { gap:6px; }
-      :host([data-mobile-ui="true"]) .role-tools .search-input { min-height:44px; }
-      :host([data-mobile-ui="true"]) .role-tab { min-height:40px; }
-      :host([data-mobile-ui="true"]) .selected-role-summary { min-height:32px; margin-top:6px; padding-block:4px; }
-      :host([data-mobile-ui="true"]) .role-catalog-shell { margin-top:6px; }
+      :host([data-mobile-ui="true"]) .role-tools { gap:8px; }
+      :host([data-mobile-ui="true"]) .role-catalog-shell .catalog-head { background:none; border:0; padding:0 0 7px; }
+      :host([data-mobile-ui="true"]) [data-mobile-section="roles"] .section-head .badge { background:#edf1ff; color:var(--brand-dark); }
+      :host([data-mobile-ui="true"]) .role-tools .search-input { min-height:44px; border-color:#d4dcee; background:#fafbff; }
+      :host([data-mobile-ui="true"]) .role-tabs { gap:2px; background:#eef2fa; padding:3px; border-radius:12px; }
+      :host([data-mobile-ui="true"]) .role-tab { min-height:40px; background:transparent; border:0; border-radius:9px; color:#526081; font-size:13px; padding:0 3px; }
+      :host([data-mobile-ui="true"]) .role-tab.active { background:#fff; color:var(--brand-dark); box-shadow:0 1px 4px #1d34691b; }
+      :host([data-mobile-ui="true"]) .selected-role-summary { min-height:32px; margin:0; padding:0; background:none; gap:6px; color:var(--muted); }
+      :host([data-mobile-ui="true"]) .clear-roles { flex:none; background:#edf1ff; color:var(--brand-dark); }
+      :host([data-mobile-ui="true"]) .role-catalog-shell { margin:0; border:none; }
+      :host([data-mobile-ui="true"]) .role-catalog { padding:0; }
       :host([data-mobile-ui="true"]) .role-option {
-        min-height:52px;
-        grid-template-columns:34px minmax(0,1fr);
-        gap:7px;
-        padding:5px;
-        border-radius:12px;
+        position:relative; min-height:64px;
+        grid-template-columns:clamp(34px,10vw,48px) minmax(0,1fr);
+        gap:7px; padding:6px; border-radius:12px;
+        border-color:#e2e7f3; background:#fcfdff;
       }
-      :host([data-mobile-ui="true"]) .role-image { width:34px; height:34px; border-radius:9px; }
-      :host([data-mobile-ui="true"]) .role-option-name { font-size:11px; line-height:1.3; }
-      :host([data-mobile-ui="true"]) .role-rarity { margin-top:1px; font-size:9px; }
+      :host([data-mobile-ui="true"]) .role-option.selected { border-color:var(--brand); background:#edf2ff; box-shadow:inset 0 0 0 .5px var(--brand); }
+      :host([data-mobile-ui="true"]) .role-image { width:100%; height:auto; aspect-ratio:1; border-radius:9px; border-color:var(--line); background:#eef2fa; }
+      :host([data-mobile-ui="true"]) .role-caption { min-width:0; display:grid; gap:2px; }
+      :host([data-mobile-ui="true"]) .role-option-name { font-size:13px; line-height:1.3; overflow-wrap:anywhere; }
+      :host([data-mobile-ui="true"]) .role-costume { color:var(--muted); font-size:11px; line-height:1.3; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+      :host([data-mobile-ui="true"]) .role-rarity { margin:0; font-size:11px; line-height:1.1; color:#956211; }
+      :host([data-mobile-ui="true"]) .role-check { position:absolute; right:4px; bottom:4px; display:grid; place-items:center; color:#fff; background:var(--brand); border-radius:50%; width:17px; height:17px; }
+      :host([data-mobile-ui="true"]) .role-check svg { width:14px; height:14px; stroke-width:2.7; }
       :host([data-mobile-ui="true"]) .mobile-role-pagination {
-        min-height:48px;
-        display:grid;
-        grid-template-columns:1fr auto 1fr;
-        align-items:center;
-        gap:8px;
-        padding:6px;
-        border-top:1px solid var(--line);
-        color:var(--muted);
-        font-size:11px;
-        font-variant-numeric:tabular-nums;
-        text-align:center;
+        display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:10px;
+        margin-top:9px; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; text-align:center;
       }
       :host([data-mobile-ui="true"]) .mobile-role-pagination button {
-        min-height:44px;
-        border:0;
-        border-radius:11px;
-        color:var(--brand-dark);
-        background:#eaf7ef;
-        font-size:12px;
-        font-weight:750;
+        min-height:44px; border:1px solid #d1dcff; border-radius:11px;
+        color:var(--brand-dark); background:#edf1ff; font-size:14px; font-weight:700;
       }
-      :host([data-mobile-ui="true"]) .mobile-role-pagination button:disabled { opacity:.38; }
+      :host([data-mobile-ui="true"]) .mobile-role-pagination button:disabled { background:#f3f5fa; border-color:#e6e9f1; color:#63708c; }
       :host([data-mobile-ui="true"]) .factor-option-name { font-size:13px; }
       :host([data-mobile-ui="true"]) .factor-option-name { font-size:14px; }
       :host([data-mobile-ui="true"]) .priority-item {
@@ -897,8 +873,10 @@
         padding:12px;
         border:0;
         border-radius:16px;
-        background:#f1f8f4;
+        background:#f6f8ff;
       }
+      :host([data-mobile-ui="true"]) .recognition-notice:not(.error),
+      :host([data-mobile-ui="true"]) .recognition-summary { background:#edf1ff; color:var(--brand-dark); }
       :host([data-mobile-ui="true"]) .recognizer-kicker { display:none; }
       :host([data-mobile-ui="true"]) .recognizer-textarea { min-height:116px; }
       :host([data-mobile-ui="true"]) .recognizer-actions { gap:8px; }
@@ -1312,9 +1290,12 @@
       :host([data-mobile-ui="true"]) .section-head h2 { color:var(--ink); border-left:4px solid #315cff; padding-left:9px; }
       :host([data-mobile-ui="true"]) #body > .section[data-mobile-factor-order="picker"] > .section-head h2 { border-left-color:#ef5ab5; }
       :host([data-mobile-ui="true"]) .mobile-data-statement > .section-head h2 { border-left-color:#65b947; }
-      :host([data-mobile-ui="true"]) .primary { background:linear-gradient(115deg,#356aff,#3451e5); box-shadow:0 4px 10px #315cff24; }
+      :host([data-mobile-ui="true"]) .primary {
+        background:linear-gradient(115deg,transparent 78%,#fff1 78% 81%,transparent 81% 83%,#fff1 83% 88%,transparent 88%),linear-gradient(110deg,#3061e8,#5343d8);
+        box-shadow:0 3px 8px #3547d02b;
+      }
       :host([data-mobile-ui="true"]) .primary:disabled { box-shadow:none; }
-      :host([data-mobile-ui="true"]) .mobile-factor-mode,
+      :host([data-mobile-ui="true"]) .mobile-factor-mode-switch,
       :host([data-mobile-ui="true"]) .mobile-tier-tabs { background:#f0f1f8; }
       :host([data-mobile-ui="true"]) .mobile-update-icon,
       :host([data-mobile-ui="true"]) [data-mobile-check-update],
@@ -1322,7 +1303,7 @@
       :host([data-mobile-ui="true"]) .mobile-search-head strong { background:#edf1ff; }
       :host([data-mobile-ui="true"]) .factor-option { display:grid; grid-template-columns:minmax(0,1fr); grid-template-areas:"name" "badge" "mapping"; gap:3px; text-align:left; align-content:start; }
       :host([data-mobile-ui="true"]) .factor-option-name { grid-area:name; font-size:12px; line-height:1.45; }
-      :host([data-mobile-ui="true"]) .factor-option-state { grid-area:badge; font-size:9px; font-weight:650; }
+      :host([data-mobile-ui="true"]) .factor-option-state { grid-area:badge; display:inline-flex; align-items:center; min-height:16px; font-size:11px; font-weight:650; }
       :host([data-mobile-ui="true"]) .factor-option-mapping { font-size:10px; }
       :host([data-mobile-ui="true"][data-mobile-page="factors"]) .section,
       :host([data-mobile-ui="true"][data-mobile-page="results"]) .section { border-radius:16px; box-shadow:0 3px 12px #4b488512; }
@@ -1568,28 +1549,17 @@
         ui.root.activeElement?.blur();
         restoreScrollPosition(ui, activePage, savedTop, true);
       }
-      const rolePageButton = event.target.closest("[data-role-page]");
-      if (rolePageButton && !rolePageButton.disabled) {
-        rolePage += rolePageButton.dataset.rolePage === "next" ? 1 : -1;
-        updateRolePagination(ui);
-        ui.root.getElementById("role-catalog")?.scrollIntoView({ block: "nearest" });
-        return;
-      }
-      if (event.target.closest("[data-role-rarity]")) {
-        rolePage = 0;
-        requestAnimationFrame(() => updateRolePagination(findUi(), true));
-      }
       const searchButton = event.target.closest("#search-button");
       if (!searchButton || searchButton.disabled) return;
-      awaitingResults = true;
       activate("results", { resetScroll: true });
     }, true);
-    ui.root.addEventListener("input", (event) => {
-      if (event.target.closest("#role-search")) {
-        rolePage = 0;
-        requestAnimationFrame(() => updateRolePagination(findUi(), true));
-      }
-    }, true);
+    // Progress changes do not replace the body. Update only the results placeholder.
+    ui.root.addEventListener("uma-seed-search-status", (event) => {
+      const wasBusy = awaitingResults;
+      awaitingResults = Boolean(event.detail?.busy);
+      ensureEmptyResults(ui, Boolean(ui.root.getElementById("results-section")));
+      if (wasBusy !== awaitingResults) updateNavigation(ui);
+    });
     ui.root.addEventListener("uma-seed-render-start", (event) => {
       closeFactorEditor(ui);
       const top = Number(event.detail?.scrollTop);
@@ -1609,21 +1579,10 @@
       restoreScrollPosition(currentUi, snapshot.page, snapshot.top, true);
     });
 
-    const observer = new MutationObserver(() => {
-      if (applyScheduled) return;
-      applyScheduled = true;
-      requestAnimationFrame(() => {
-        applyScheduled = false;
-        const currentUi = findUi();
-        if (!currentUi) return;
-        const hasResults = Boolean(currentUi.root.getElementById("results-section"));
-        if (hasResults) awaitingResults = false;
-        else if (awaitingResults && currentUi.root.getElementById("status")?.matches(".error,.success")) awaitingResults = false;
-        mapSections(currentUi);
-        restoreScrollPosition(currentUi, activePage, scrollPositions.get(activePage) || 0);
-      });
-    });
-    observer.observe(ui.body, { childList: true });
+    // The renderer replaces only data-seed-control sections. Settings persist
+    // across renders, and the two events above cover controls and search results.
+    ensureAppSettingsSection(ui);
+    ensureDataStatementSection(ui);
     mapSections(ui);
     globalThis.UmaSeedApp?.restoreDownloadedUpdate?.();
   }

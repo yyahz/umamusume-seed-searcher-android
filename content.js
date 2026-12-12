@@ -15,6 +15,9 @@
   const STORAGE_KEY = "umaSeedOptimizerPreferencesV1";
   const SESSION_STORAGE_KEY = "umaSeedOptimizerSessionV1";
   const MANY_FACTOR_COOLDOWN_THRESHOLD = 15;
+  const ROLE_PAGE_SIZE = 4;
+  const RESULT_LIMIT = 80;
+  const CLOSED_PANEL_RETENTION_MS = 5 * 60_000;
   const searchGuard = requestGuard?.createSearchRequestGuard();
   let cooldownRenderTimer = null;
   const COLOR_META = {
@@ -29,6 +32,7 @@
     比赛: { name: "比赛", examples: "中京短途赛、中山大奖赛", color: "#4D5D7C", soft: "#EBEFF4" }
   };
   const ICONS = {
+    check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>',
     spark: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l1.7 5.1L19 9l-5.3 1.9L12 16l-1.7-5.1L5 9l5.3-1.9L12 2Z"/><path d="m18.5 15 .9 2.6L22 18.5l-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.6Z"/></svg>',
     close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>',
     grip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/></svg>',
@@ -46,6 +50,7 @@
     busy: false,
     roleQuery: "",
     roleRarity: "all",
+    rolePage: 1,
     selectedRoleIds: new Set(),
     roles: [],
     activeColor: "blue",
@@ -68,6 +73,7 @@
     forceRefresh: false,
     status: "正在读取简中因子目录…",
     statusKind: "neutral",
+    resultTotal: 0,
     results: []
   };
 
@@ -123,10 +129,10 @@
     if (cooldownRenderTimer) clearTimeout(cooldownRenderTimer);
     cooldownRenderTimer = null;
     const remaining = searchGuard?.remainingCooldownMs() || 0;
-    if (remaining <= 0) return;
+    if (remaining <= 0 || !state.open) return;
     cooldownRenderTimer = setTimeout(() => {
       cooldownRenderTimer = null;
-      if (!state.busy) render();
+      if (!state.busy) updateActionBar();
     }, Math.min(1000, remaining + 20));
   }
 
@@ -243,6 +249,7 @@
       button { cursor:pointer; }
       button:focus-visible,input:focus-visible,select:focus-visible,[draggable="true"]:focus-visible { outline:3px solid color-mix(in srgb,var(--focus) 75%,white); outline-offset:2px; }
       svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
+      .role-check svg,.factor-option-state svg { width:16px; height:16px; display:block; }
       .launcher { position:fixed; right:18px; bottom:90px; z-index:2147483646; min-height:52px; border:0; border-radius:18px; padding:0 18px; display:flex; align-items:center; gap:9px; color:#fff; background:linear-gradient(135deg,#0d7848,#075834); box-shadow:0 12px 28px #075e3638; font-weight:700; }
       .launcher:hover { filter:brightness(1.04); }
       .launcher-icon { width:30px; height:30px; flex:0 0 auto; border-radius:9px; object-fit:cover; box-shadow:0 1px 5px #053d2530; }
@@ -330,7 +337,7 @@
       .recognition-apply { border:0; color:#fff; background:var(--brand); }
       .recognition-apply:disabled { cursor:not-allowed; opacity:.48; }
       .recognition-cancel { border:1px solid var(--line); color:var(--muted); background:#fff; }
-      .recognition-notice { min-height:44px; display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:9px; border-radius:10px; padding:7px 9px; color:var(--brand-dark); background:#e9f7ef; font-size:11px; line-height:1.45; }
+      .recognition-notice { min-height:44px; display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:9px; border-radius:10px; padding:7px 9px; color:var(--brand-dark); background:#e9f7ef; font-size:11px; line-height:1.45; }
       .recognition-notice.error { color:var(--danger); background:#fff0ee; }
       .undo-import { flex:0 0 auto; border:1px solid currentColor; color:inherit; background:#fff; }
       .factor-tabs { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:12px; }
@@ -472,7 +479,23 @@
     searchButton: shadow.getElementById("search-button")
   };
 
+  let closedPanelTimer = null;
+  let savedResultScroll = null;
+
+  function releaseClosedPanel() {
+    closedPanelTimer = null;
+    if (state.open) return;
+    state.factorIndex = null;
+    const section = shadow.getElementById("results-section");
+    if (!section) return;
+    savedResultScroll = renderedResults === state.results ? elements.body.scrollTop : null;
+    section.remove();
+    renderedResults = null;
+  }
+
   function setOpen(open) {
+    clearTimeout(closedPanelTimer);
+    closedPanelTimer = null;
     state.open = Boolean(open);
     elements.panel.classList.toggle("open", state.open);
     elements.scrim.classList.toggle("open", state.open);
@@ -482,9 +505,19 @@
     elements.launcher.hidden = state.open;
     if (state.open) {
       render();
-      setTimeout(() => elements.close.focus(), 0);
+      if (savedResultScroll !== null) {
+        elements.body.scrollTop = savedResultScroll;
+        savedResultScroll = null;
+      }
+      if (host.dataset.mobileUi !== "true") {
+        setTimeout(() => { if (state.open) elements.close.focus({ preventScroll: true }); }, 0);
+      }
     } else {
-      elements.launcher.hidden = false;
+      clearTimeout(cooldownRenderTimer);
+      cooldownRenderTimer = null;
+      if (state.factorIndex || renderedResults?.length) {
+        closedPanelTimer = setTimeout(releaseClosedPanel, CLOSED_PANEL_RETENTION_MS);
+      }
       elements.launcher.focus();
     }
   }
@@ -519,19 +552,35 @@
 
   function renderRoleCatalog(query = state.roleQuery) {
     const matches = filteredRoles(query);
-    const items = matches.length
-      ? matches.map((role) => {
+    const pageCount = Math.max(1, Math.ceil(matches.length / ROLE_PAGE_SIZE));
+    state.rolePage = Math.min(Math.max(1, state.rolePage), pageCount);
+    const start = (state.rolePage - 1) * ROLE_PAGE_SIZE;
+    const visible = matches.slice(start, start + ROLE_PAGE_SIZE);
+    const items = visible.length
+      ? visible.map((role) => {
         const cardId = String(role.card_id);
         const selected = state.selectedRoleIds.has(cardId);
-        const rarity = role.rarity > 0 ? `${"★".repeat(role.rarity)} · ${role.rarity}星` : "未标星";
+        const rarity = role.rarity > 0 ? "★".repeat(role.rarity) : "未标星";
+        const parts = role.name.match(/^[【［\[](.+?)[】］\]](.+)$/u);
+        const name = parts?.[2] || role.name;
         return `<button class="role-option ${selected ? "selected" : ""}" type="button" data-role-id="${escapeHtml(cardId)}" aria-pressed="${selected}" title="${escapeHtml(role.name)} · ${rarity}">
-          ${role.icon_url ? `<img class="role-image" src="${escapeHtml(role.icon_url)}" alt="" loading="lazy">` : `<span class="role-image role-image-fallback" aria-hidden="true">${escapeHtml(role.name.slice(0, 1))}</span>`}
-          <span><span class="role-option-name">${escapeHtml(role.name)}</span><span class="role-rarity">${rarity}</span></span>
+          ${role.icon_url ? `<img class="role-image" src="${escapeHtml(role.icon_url)}" alt="" loading="lazy">` : `<span class="role-image role-image-fallback" aria-hidden="true">${escapeHtml(name.slice(0, 1))}</span>`}
+          <span class="role-caption">
+            <span class="role-option-name">${escapeHtml(name)}</span>
+            ${parts ? `<span class="role-costume">${escapeHtml(parts[1])}</span>` : ""}
+            <span class="role-rarity" aria-label="${role.rarity} 星">${rarity}</span>
+          </span>
+          ${selected ? `<span class="role-check">${ICONS.check}</span>` : ""}
         </button>`;
       }).join("")
       : '<div class="selected-empty" style="grid-column:1/-1">没有找到符合条件的角色。</div>';
     return `<div class="catalog-head"><span>可选角色</span><span>共 ${matches.length} 个</span></div>
-      <div class="role-catalog" id="role-catalog">${items}</div>`;
+      <div class="role-catalog" id="role-catalog">${items}</div>
+      <nav class="mobile-role-pagination" aria-label="角色目录分页" ${pageCount === 1 ? "hidden" : ""}>
+        <button type="button" data-role-page="previous" ${state.rolePage <= 1 ? "disabled" : ""}>上一组</button>
+        <span aria-live="polite">第 ${state.rolePage} / ${pageCount} 组</span>
+        <button type="button" data-role-page="next" ${state.rolePage >= pageCount ? "disabled" : ""}>下一组</button>
+      </nav>`;
   }
 
   function renderRoleSelector() {
@@ -653,14 +702,14 @@
         const mapping = factor.virtualGold ? ` → ${factor.lowerSkillName}` : "";
         return `<button class="factor-option ${factor.virtualGold ? "gold-skill" : ""} ${selected ? "selected" : ""}" type="button" ${selected ? `data-selected-factor="${escapeHtml(key)}"` : `data-add-factor="${escapeHtml(catalogKey)}"`} aria-pressed="${selected}" title="${escapeHtml(factor.name)}${escapeHtml(mapping)} · ${selected ? "再次点击取消选择" : equivalent ? "点击改用此名称显示" : escapeHtml(factor.subtype)}">
           <span class="factor-option-name">${escapeHtml(factor.name)}</span>
-          <span class="factor-option-state">${selected ? "再点取消" : factor.virtualGold ? "金技能" : equivalent ? "同一下位" : escapeHtml(factor.subtype)}</span>
+          <span class="factor-option-state">${selected ? ICONS.check : factor.virtualGold ? "金技能" : equivalent ? "同一下位" : escapeHtml(factor.subtype)}</span>
           ${factor.virtualGold ? `<span class="factor-option-mapping">对应因子：${escapeHtml(factor.lowerSkillName)}</span>` : ""}
         </button>`;
       }).join("")
       : '<div class="selected-empty" style="grid-column:1/-1">没有找到符合条件的因子。</div>';
     const pageCount = Math.max(1, Math.ceil(matches.length / pageSize));
     const currentPage = Math.floor(offset / pageSize) + 1;
-    return `<div class="catalog-head"><span>具体可选项</span><span>${matches.length ? `${offset + 1}–${offset + visible.length}` : 0} / ${matches.length}</span></div>
+    return `<div class="catalog-head"><span>可选因子</span><span>${matches.length ? `${offset + 1}–${offset + visible.length}` : 0} / ${matches.length}</span></div>
       <div class="factor-catalog" id="factor-catalog">${items}</div>
       ${paginated && matches.length > pageSize ? `<div class="catalog-pagination"><button class="catalog-page-button" type="button" data-catalog-page="previous" ${offset === 0 ? "disabled" : ""}>上一批</button><span>${currentPage} / ${pageCount}</span><button class="catalog-page-button" type="button" data-catalog-page="next" ${offset + pageSize >= matches.length ? "disabled" : ""}>下一批</button></div>` : ""}`;
   }
@@ -826,13 +875,12 @@
   }
 
   function renderQuickRecognizer() {
-    const ready = Boolean(state.factorIndex && recognizer);
+    const ready = Boolean(recognizer?.buildCatalogIndex && state.factors.length);
     const disabled = !ready || !state.quickFactorText.trim();
     return `<div class="quick-recognizer">
       <div class="recognizer-head"><div><label class="recognizer-label" for="bulk-factor-input">粘贴攻略技能清单</label><p class="recognizer-helper" id="bulk-factor-help">支持多段累计、繁中转换和 OCR 容错。</p></div><span class="recognizer-kicker">${ready ? "本地解析" : "尚未就绪"}</span></div>
       <textarea class="recognizer-textarea" id="bulk-factor-input" aria-describedby="bulk-factor-help" placeholder="例如：毅力9本体3，英里9本体3，心头一击，位置感打基础点燃青春智，URA剧本" ${ready ? "" : "disabled"}>${escapeHtml(state.quickFactorText)}</textarea>
       <div class="recognizer-actions"><span class="recognizer-hint">未写星级：家系 1★ · 本体 0★；20 项以上按原文顺序自动分级。</span><button class="recognizer-button" id="recognize-factor-text" type="button" ${disabled ? "disabled" : ""}>${ICONS.scan}识别并预览</button></div>
-      ${renderRecognitionNotice()}
       ${renderPendingRecognition()}
       ${renderRecognitionPreview()}
     </div>`;
@@ -846,6 +894,7 @@
     const searchExamples = activeWhiteSubtype?.examples || meta.examples;
     return `
       ${renderQuickRecognizer()}
+      ${renderRecognitionNotice()}
       <div class="factor-manual-picker">
         <div class="factor-manual-heading"><b>继续手动选择</b><span>识别之外也可逐项补充</span></div>
         <div class="factor-tabs" role="tablist" aria-label="因子颜色">${state.colorOrder.map((colorId) => {
@@ -916,11 +965,11 @@
 
   function renderResults() {
     if (!state.results.length) return "";
-    const visibleResults = state.results.slice(0, 80);
+    const count = state.results.length;
     return `
-      <section class="section" id="results-section">
-        <div class="results-head"><div><h2>推荐列表</h2><p class="helper">综合分仅用于本次偏好内的相对排序。</p></div><div class="results-tools"><div class="result-count" data-total-count="${state.results.length}">${visibleResults.length < state.results.length ? `前 ${visibleResults.length} / 共 ${state.results.length} 位` : `共 ${state.results.length} 位候选`}</div><button class="results-rerun" type="button" data-results-rerun ${state.busy ? "disabled" : ""}>重新搜索</button></div></div>
-        <div class="result-list">${visibleResults.map((item, index) => {
+      <section class="section" id="results-section" data-mobile-section="results">
+        <div class="results-head"><div><h2>推荐列表</h2><p class="helper">综合分仅用于本次偏好内的相对排序。</p></div><div class="results-tools"><div class="result-count" data-total-count="${state.resultTotal}">${count < state.resultTotal ? `前 ${count} / 共 ${state.resultTotal} 位` : `共 ${count} 位候选`}</div><button class="results-rerun" type="button" data-results-rerun>重新搜索</button></div></div>
+        <div class="result-list">${state.results.map((item, index) => {
           const candidate = item.candidate || {};
           const hero = candidate.hero_card || {};
           const id = String(candidate.role_id || "未知");
@@ -957,8 +1006,26 @@
       </section>`;
   }
 
+  // Keep the mobile shell's direct-child sections and reuse result cards while editing.
+  let renderedResults = null;
+  let renderedOrder = "";
+
+  function refreshResults() {
+    const order = state.colorOrder.join(",");
+    if (renderedResults === state.results && renderedOrder === order) return;
+    shadow.getElementById("results-section")?.remove();
+    if (state.results.length && !state.open) {
+      renderedResults = null;
+      return;
+    }
+    if (state.results.length) elements.body.insertAdjacentHTML("beforeend", renderResults().trim());
+    renderedResults = state.results;
+    renderedOrder = order;
+  }
+
   function render() {
-    const renderScrollTop = elements.body.scrollTop;
+    // The shell also restores this snapshot on the next animation frame.
+    const renderScrollTop = savedResultScroll ?? elements.body.scrollTop;
     shadow.dispatchEvent(new CustomEvent("uma-seed-render-start", {
       detail: { scrollTop: renderScrollTop }
     }));
@@ -967,44 +1034,60 @@
       state.recognitionBatches.length || state.recognition || state.quickFactorText.trim()
     );
     const activeMeta = activeFactorVisualMeta();
-    elements.body.innerHTML = `
-      <section class="section">
+    const controls = document.createElement("template");
+    controls.innerHTML = `
+      <section class="section" data-seed-control>
         <div class="section-head"><div><h2>1. 选择角色</h2><p class="helper">可多选；不选时搜索全部角色。角色初始星级只用于整理目录。</p></div><span class="badge" style="--factor-color:var(--brand);--factor-soft:#e9f7ef">${state.selectedRoleIds.size} 个</span></div>
         ${state.loadingRoles ? '<div class="loading-line" aria-label="正在加载角色目录"></div>' : renderRoleSelector()}
       </section>
-      <section class="section">
+      <section class="section" data-seed-control>
         <div class="section-head"><div><h2>2. 优先级排序</h2><p class="helper">按住每行中间的因子名称上下拖动；综合分相同时会严格按本顺序逐色比较，也可使用右侧上下按钮。</p></div></div>
         <ol class="priority-list" id="priority-list">${renderColorOrder()}</ol>
       </section>
-      <section class="section">
+      <section class="section" data-seed-control>
         <div class="section-head"><div><h2>3. 选择具体因子、双星级与优先级</h2><p class="helper">星级均为最低门槛；本体 0★ 表示本体可以没有该因子。蓝、红因子未同时达到家系与本体门槛时得 0 分；四类因子均可设为“必需”，未达双门槛时不算合格。</p></div><div class="section-head-actions"><span class="badge" style="--factor-color:${activeMeta.color};--factor-soft:${activeMeta.soft}">${selectedCount} 项</span>${selectedCount || hasRecognitionWork ? '<button class="reset-factors" id="reset-factors" type="button">清空</button>' : ""}</div></div>
         ${state.loadingFactors ? '<div class="loading-line" aria-label="正在加载因子目录"></div>' : renderConfigurator()}
       </section>
-      <section class="section">
+      <section class="section" data-seed-control>
         <div class="section-head"><div><h2>4. 搜索范围</h2><p class="helper">会在已选角色内合并默认池、高优先组合与单因子候选，再统一重排。</p></div></div>
         <div class="settings">
           <label class="field-label">每组候选页数<select class="select" id="depth"><option value="1" ${state.depth === 1 ? "selected" : ""}>1 页 · 最多 20 位</option><option value="2" ${state.depth === 2 ? "selected" : ""}>2 页 · 最多 40 位（推荐）</option><option value="3" ${state.depth === 3 ? "selected" : ""}>3 页 · 最多 60 位</option></select></label>
           <label class="field-label">候选可用性<span class="toggle"><input id="filter-full" type="checkbox" ${state.filterFull ? "checked" : ""}>排除关注人数已满</span></label>
           <label class="field-label">候选缓存<span class="toggle"><input id="force-refresh" type="checkbox" ${state.forceRefresh ? "checked" : ""}>本次强制刷新</span></label>
         </div>
-      </section>
-      ${renderResults()}`;
-    elements.status.textContent = state.status;
+      </section>`;
+    elements.body.querySelectorAll(":scope > [data-seed-control]").forEach(section => section.remove());
+    elements.body.prepend(...controls.content.children);
+    bindRenderedEvents();
+    refreshResults();
+    updateActionBar();
+    shadow.dispatchEvent(new CustomEvent("uma-seed-render-end", {
+      detail: { scrollTop: renderScrollTop }
+    }));
+  }
+
+  function updateActionBar() {
+    if (elements.status.textContent !== state.status) elements.status.textContent = state.status;
     elements.status.className = `status ${state.statusKind}`;
     const remainingCooldown = cooldownSeconds();
     elements.searchButton.disabled = state.busy
       || state.loadingFactors
       || state.loadingRoles
+      || !state.roles.length
+      || !state.factors.length
       || !state.selected.size
       || remainingCooldown > 0;
     elements.searchButton.textContent = state.busy
       ? "正在汇总并评分…"
       : remainingCooldown > 0 ? `请稍候 ${remainingCooldown} 秒` : "开始寻找合适种马";
+    const rerun = shadow.querySelector("[data-results-rerun]");
+    if (rerun) rerun.disabled = elements.searchButton.disabled;
     scheduleCooldownRender();
-    bindRenderedEvents();
-    shadow.dispatchEvent(new CustomEvent("uma-seed-render-end", {
-      detail: { scrollTop: renderScrollTop }
-    }));
+  }
+
+  function notifySearchStatus() {
+    updateActionBar();
+    shadow.dispatchEvent(new CustomEvent("uma-seed-search-status", { detail: { busy: state.busy } }));
   }
 
   function moveColor(colorId, delta) {
@@ -1027,6 +1110,8 @@
     shadow.activeElement?.blur();
     state.colorOrder = [...order];
     savePreferences();
+    refreshResults();
+    updateActionBar();
     const factorTabs = shadow.querySelector(".factor-tabs");
     if (factorTabs) {
       state.colorOrder.forEach((colorId) => {
@@ -1143,13 +1228,16 @@
     const input = shadow.getElementById("bulk-factor-input");
     state.quickFactorText = String(input?.value || state.quickFactorText || "");
     if (!state.importUndo) state.recognitionNotice = null;
-    if (!recognizer || !state.factorIndex) {
+    if (!recognizer?.buildCatalogIndex || !state.factors.length) {
       state.recognition = null;
       state.recognitionNotice = { kind: "error", message: "因子识别器尚未就绪，请刷新页面后重试。" };
       render();
       return;
     }
     try {
+      state.factorIndex ??= recognizer.buildCatalogIndex(state.factors, {
+        aliases: traditionalNameMap?.buildAliases?.(state.factors) || []
+      });
       state.recognition = recognizer.recognizeFactorText(state.quickFactorText, state.factorIndex);
     } catch (error) {
       state.recognition = null;
@@ -1248,6 +1336,7 @@
     state.selected = cloneSelectedMap(undo.selected);
     if (undoKind === "reset") {
       state.results = Array.isArray(undo.results) ? undo.results : [];
+      state.resultTotal = undo.resultTotal ?? state.results.length;
       state.status = undo.status || "已恢复重置前的因子选择。";
       state.statusKind = undo.statusKind || "neutral";
     }
@@ -1258,7 +1347,9 @@
     };
     savePreferences();
     render();
-    setTimeout(() => shadow.getElementById("bulk-factor-input")?.focus(), 0);
+    if (host.dataset.mobileUi !== "true") {
+      setTimeout(() => shadow.getElementById("bulk-factor-input")?.focus({ preventScroll: true }), 0);
+    }
   }
 
   function resetSelectedFactors() {
@@ -1271,11 +1362,13 @@
       kind: "reset",
       selected: before,
       results: state.results,
+      resultTotal: state.resultTotal,
       status: state.status,
       statusKind: state.statusKind
     } : null;
     state.selected.clear();
     state.results = [];
+    state.resultTotal = 0;
     state.recognition = null;
     state.recognitionBatches = [];
     state.quickFactorText = "";
@@ -1356,7 +1449,7 @@
     const recognizeButton = shadow.getElementById("recognize-factor-text");
     bulkInput?.addEventListener("input", () => {
       state.quickFactorText = bulkInput.value;
-      recognizeButton.disabled = !state.factorIndex || !bulkInput.value.trim();
+      recognizeButton.disabled = bulkInput.disabled || !bulkInput.value.trim();
       if (state.recognition) {
         state.recognition = null;
         shadow.getElementById("recognition-feedback")?.remove();
@@ -1388,15 +1481,24 @@
     bindFactorTierDrag();
     shadow.querySelectorAll("[data-role-rarity]").forEach((button) => button.addEventListener("click", () => {
       state.roleRarity = button.dataset.roleRarity;
+      state.rolePage = 1;
       render();
       restoreCatalogSearchFocus("role-search");
     }));
     const roleSearch = shadow.getElementById("role-search");
     roleSearch?.addEventListener("input", () => {
+      state.rolePage = 1;
       updateRoleCatalog(roleSearch.value);
     });
     const roleCatalogShell = shadow.getElementById("role-catalog-shell");
     roleCatalogShell?.addEventListener("click", (event) => {
+      const pageButton = event.target.closest("[data-role-page]");
+      if (pageButton && !pageButton.disabled) {
+        state.rolePage += pageButton.dataset.rolePage === "next" ? 1 : -1;
+        updateRoleCatalog(state.roleQuery);
+        shadow.getElementById("role-catalog")?.scrollIntoView({ block: "nearest" });
+        return;
+      }
       const roleOption = event.target.closest("[data-role-id]");
       if (!roleOption) return;
       const cardId = roleOption.dataset.roleId;
@@ -1499,21 +1601,32 @@
     shadow.getElementById("force-refresh")?.addEventListener("change", (event) => {
       state.forceRefresh = event.target.checked;
     });
-    shadow.querySelector("[data-results-rerun]")?.addEventListener("click", () => elements.searchButton.click());
-    shadow.querySelectorAll("[data-copy-id]").forEach((button) => button.addEventListener("click", async () => {
+  }
+
+  async function handleResultClick(event) {
+    if (event.target.closest("[data-results-rerun]")) {
+      elements.searchButton.click();
+      return;
+    }
+    const button = event.target.closest("[data-copy-id]");
+    if (!button) return;
+    const label = button.querySelector("span");
+    try {
+      await navigator.clipboard.writeText(button.dataset.copyId);
+      label.textContent = "已复制";
+    } catch (_) {
+      const input = document.createElement("textarea");
+      input.value = button.dataset.copyId;
+      document.body.appendChild(input);
       try {
-        await navigator.clipboard.writeText(button.dataset.copyId);
-        button.textContent = "已复制";
-      } catch (_) {
-        const input = document.createElement("textarea");
-        input.value = button.dataset.copyId;
-        document.body.appendChild(input);
         input.select();
-        document.execCommand("copy");
+        label.textContent = document.execCommand("copy") ? "已复制" : "复制失败";
+      } catch (_) {
+        label.textContent = "复制失败";
+      } finally {
         input.remove();
-        button.textContent = "已复制";
       }
-    }));
+    }
   }
 
   function responseRecords(response) {
@@ -1530,41 +1643,46 @@
     if (!searchGuard) {
       state.statusKind = "error";
       state.status = "访问保护模块未加载，请重新加载扩展后刷新页面。";
-      render();
+      notifySearchStatus();
       return;
     }
     const initialCooldown = cooldownSeconds();
     if (initialCooldown > 0) {
       state.statusKind = "neutral";
       state.status = `为避免接口访问过快，请等待 ${initialCooldown} 秒后再搜索。`;
-      render();
+      notifySearchStatus();
       return;
     }
     state.busy = true;
     state.results = [];
+    state.resultTotal = 0;
     state.statusKind = "neutral";
     const forceRefresh = state.forceRefresh;
     state.forceRefresh = false;
-    if (forceRefresh) searchGuard.clearCache();
+    if (forceRefresh) {
+      searchGuard.clearCache();
+      shadow.getElementById("force-refresh").checked = false;
+    }
     state.status = forceRefresh ? "已清空候选缓存，正在重新查询…" : "正在准备候选查询…";
-    render();
+    refreshResults();
+    notifySearchStatus();
     const preferences = preferenceDocument();
-    const plans = ranking.planQueries(preferences, 12);
-    const totalSteps = plans.length * state.depth;
     const candidates = new Map();
     let completed = 0;
     let cacheHits = 0;
     try {
+      const plans = ranking.planQueries(preferences, 12);
+      const totalSteps = plans.length * preferences.depth;
       for (const plan of plans) {
-        for (let page = 1; page <= state.depth; page += 1) {
+        for (let page = 1; page <= preferences.depth; page += 1) {
           state.status = `正在搜索“${plan.label}” · ${Math.min(completed + 1, totalSteps)}/${totalSteps} · 已收集 ${candidates.size} 位候选`;
-          render();
+          notifySearchStatus();
           const requestPayload = {
             filters: plan.filters,
             cardIds: preferences.cardIds,
             pageNum: page,
             pageSize: 20,
-            filterFollowReachLimit: state.filterFull
+            filterFollowReachLimit: preferences.filterFull
           };
           const guarded = await searchGuard.request(
             requestPayload,
@@ -1581,39 +1699,32 @@
           if (!response?.data?.has_next_page) break;
         }
       }
-      state.results = ranking.rankCandidates([...candidates.values()], preferences);
+      const ranked = ranking.rankCandidates([...candidates.values()], preferences);
+      state.resultTotal = ranked.length;
+      state.results = ranked.slice(0, RESULT_LIMIT);
       state.statusKind = "success";
       state.status = state.results.length
         ? cacheHits
           ? `已复用 ${cacheHits} 项候选缓存，并按新的颜色与因子优先级重新评分排序；共合并 ${candidates.size} 位候选。`
           : `已重新查询并合并 ${candidates.size} 位候选，按当前优先级完成评分排序。`
         : "没有找到带有所选因子的候选，请降低条件或增加搜索页数。";
-      render();
-      const resultsSection = shadow.getElementById("results-section");
-      if (resultsSection) {
-        const bodyTop = elements.body.getBoundingClientRect().top;
-        const targetTop = resultsSection.getBoundingClientRect().top - bodyTop + elements.body.scrollTop;
-        elements.body.scrollTo({
-          top: Math.max(0, targetTop - 14),
-          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
-        });
-      }
     } catch (error) {
       state.statusKind = "error";
       state.status = error?.riskControl
         ? "接口提示访问过于频繁，本页搜索已暂停 60 秒，请稍后再试。"
         : error instanceof Error ? error.message : String(error);
-      render();
     } finally {
       if (preferences.desiredFactors.length >= MANY_FACTOR_COOLDOWN_THRESHOLD) {
         searchGuard.finishSearch();
       }
       state.busy = false;
-      render();
+      refreshResults();
+      notifySearchStatus();
     }
   }
 
   elements.searchButton.addEventListener("click", searchCandidates);
+  elements.body.addEventListener("click", handleResultClick);
 
   shadow.addEventListener("uma-seed-color-reorder", (event) => {
     const colorId = String(event.detail?.color || "");
@@ -1652,10 +1763,10 @@
 
   async function initialize() {
     try {
-      await loadPreferences();
       const [factorResponse, roleResponse] = await Promise.all([
         bridgeRequest("GET_FACTORS"),
-        bridgeRequest("GET_HERO_CARDS")
+        bridgeRequest("GET_HERO_CARDS"),
+        loadPreferences()
       ]);
       if (factorResponse?.code !== 0) throw apiError(factorResponse);
       if (roleResponse?.code !== 0) throw apiError(roleResponse);
@@ -1669,14 +1780,12 @@
       state.roles = ranking.flattenHeroCardResponse(roleResponse.data);
       if (!state.factors.length) throw new Error("因子目录为空，请刷新页面重试。");
       if (!state.roles.length) throw new Error("角色目录为空，请刷新页面重试。");
-      if (!recognizer?.buildCatalogIndex) throw new Error("因子识别模块未加载，请重新加载扩展后刷新页面。");
       const traditionalAliases = traditionalNameMap?.buildAliases?.(state.factors) || [];
       state.factorSearchAliases = traditionalAliases.reduce((aliasesByName, item) => {
         if (!aliasesByName.has(item.target)) aliasesByName.set(item.target, []);
         aliasesByName.get(item.target).push(item.alias);
         return aliasesByName;
       }, new Map());
-      state.factorIndex = recognizer.buildCatalogIndex(state.factors, { aliases: traditionalAliases });
       const liveRoleIds = new Set(state.roles.map((role) => String(role.card_id)));
       state.selectedRoleIds = new Set(
         [...state.selectedRoleIds].filter((cardId) => liveRoleIds.has(cardId))
@@ -1699,6 +1808,7 @@
       state.loadingFactors = false;
       state.loadingRoles = false;
       const goldCount = state.factors.filter((factor) => factor.virtualGold).length;
+      // The native readiness probe in MainActivity matches this prefix.
       state.status = `已读取 ${state.roles.length} 个角色、${liveFactors.length} 个简中因子，并加入 ${goldCount} 个可映射金技能；请选择偏好后搜索。`;
       savePreferences();
     } catch (error) {
@@ -1708,10 +1818,7 @@
       state.status = error instanceof Error ? error.message : String(error);
     }
     if (state.open) render();
-    else {
-      elements.status.textContent = state.status;
-      elements.searchButton.disabled = !state.selected.size || !state.roles.length;
-    }
+    else updateActionBar();
   }
 
   initialize();
