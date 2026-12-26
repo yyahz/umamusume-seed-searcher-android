@@ -65,12 +65,14 @@ $extensionFiles = @(
     'factor-recognizer.js',
     'request-guard.js',
     'content.js',
-    'icons/icon-128.png'
+    'icons/icon-128.png',
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.md'
 )
 foreach ($relativePath in $extensionFiles) {
     $source = Join-Path $repoRoot $relativePath
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "缺少扩展源码：$relativePath"
+        throw "缺少打包文件：$relativePath"
     }
     $destination = Join-Path $assetsRoot ([System.IO.Path]::GetFileName($relativePath))
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null

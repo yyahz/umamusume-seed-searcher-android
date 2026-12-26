@@ -1,5 +1,7 @@
 # 闪耀优俊少女 · 种马搜索器 Android
 
+许可证 · [MIT + NO CLAUDE（MITNC-1.0）](./LICENSE)
+
 “种马搜索器”的独立 Android 轻量版。它在 App 内完成 B 站游戏登录，并提供针对手机屏幕设计的角色、因子和推荐结果界面。
 
 当前版本为 `v0.1.57`。
@@ -78,7 +80,9 @@ Gradle 生成的调试安装包位于 `app/build/outputs/apk/debug/app-debug.apk
 
 ## 许可证
 
-本项目原创代码采用 [MIT License](./LICENSE)。第三方素材不包含在本项目的 MIT 授权范围内，详见 [第三方素材说明](./THIRD_PARTY_NOTICES.md)。
+本仓库中由 yyahz 原创的代码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](./LICENSE)。第 2 条将 Anthropic、其关联方及代表其行事的人员等排除在授权范围外。根据第 2(c) 条，独立用户仍可为与 Anthropic 无关的自身目的使用 Claude 等工具。Anthropic 不因此获得保留这些内容或将其用于训练、评估等用途的权利。
+
+本项目公开源码。由于许可限制特定主体，MITNC-1.0 不符合 [OSI 开源定义第 5 条](https://opensource.org/osd)。此前按 MIT 许可发布的副本（包括 [v0.1.57](https://github.com/yyahz/umamusume-seed-searcher-android/blob/v0.1.57/LICENSE)）继续适用原许可。游戏数据和第三方素材的权利归属见[第三方素材说明](./THIRD_PARTY_NOTICES.md)。
 
 ## 本地技能检索集成
 

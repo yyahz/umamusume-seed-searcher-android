@@ -19,6 +19,7 @@ tasks.register("syncExtensionAssets", Sync) {
     into(generatedExtensionAssets)
     from(extensionRoot) {
         include extensionScripts
+        include "LICENSE", "THIRD_PARTY_NOTICES.md"
     }
     from(new File(extensionRoot, "icons")) {
         include "icon-128.png"
