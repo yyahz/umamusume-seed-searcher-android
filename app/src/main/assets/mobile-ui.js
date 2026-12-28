@@ -19,7 +19,7 @@
     settings: "设置"
   };
   const FACTOR_MODE_STORAGE_KEY = "uma-seed-mobile-factor-mode";
-  const APP_VERSION = "0.1.57";
+  const APP_VERSION = "0.1.58";
   const PROJECT_URL = "https://github.com/yyahz/umamusume-seed-searcher-android";
   const VERSION_SOURCE_URL = `${PROJECT_URL.replace("https://github.com", "https://raw.githubusercontent.com")}/main/app/build.gradle`;
   const BWIKI_URL = "https://wiki.biligame.com/umamusume/";
@@ -58,6 +58,7 @@
       button.setAttribute("aria-selected", String(active));
     });
     if (persist) {
+      updateRecognitionActionBar(ui, ui.root.getElementById("guide-output"));
       try {
         localStorage.setItem(FACTOR_MODE_STORAGE_KEY, mode);
       } catch (_) {
@@ -401,14 +402,14 @@
     }
     const preview = factorSection?.querySelector("#recognition-feedback");
     const draft = factorSection?.querySelector("#recognition-draft");
-    const mode = preview ? "preview" : draft ? "draft" : "none";
+    const mode = factorEntryMode === "manual" ? "none" : preview ? "preview" : draft ? "draft" : "none";
     ui.host.dataset.mobileRecognitionState = mode;
     if (mode === "preview") {
       const apply = factorSection.querySelector("#stage-factor-recognition");
       bar.innerHTML = `<button type="button" class="secondary" data-recognition-forward="cancel-factor-recognition">返回修改</button><button type="button" class="primary" data-recognition-forward="stage-factor-recognition" ${apply?.disabled ? "disabled" : ""}>${apply?.textContent || "加入待导入"}</button>`;
     } else if (mode === "draft") {
       const apply = factorSection.querySelector("#apply-pending-recognition");
-      bar.innerHTML = `<button type="button" class="secondary" data-recognition-continue>继续添加</button><button type="button" class="primary" data-recognition-forward="apply-pending-recognition">${apply?.textContent || "应用全部"}</button>`;
+      bar.innerHTML = `<button type="button" class="secondary" data-recognition-continue>继续添加</button><button type="button" class="primary" data-recognition-forward="apply-pending-recognition" ${apply?.disabled ? "disabled" : ""}>${apply?.textContent || "应用全部"}</button>`;
     } else {
       bar.replaceChildren();
     }
@@ -464,7 +465,7 @@
       const candidateCount = Number(statusText.match(/已收集\s*(\d+)\s*位候选/)?.[1]);
       let bar = empty.querySelector(".mobile-search-progress");
       if (!bar) {
-        empty.innerHTML = `<div class="mobile-search-head">${ICONS.results}<h2>正在寻找合适种马</h2><strong></strong></div><div class="mobile-search-progress" role="progressbar" aria-label="搜索进度" aria-valuemin="0"><span></span></div><div class="mobile-search-meta"><span data-mobile-search-plan></span><span data-mobile-search-count></span></div>`;
+        empty.innerHTML = `<div class="mobile-search-head">${ICONS.results}<h2>正在寻找合适种马</h2><strong></strong></div><div class="mobile-search-progress" role="progressbar" aria-label="搜索进度" aria-valuemin="0"><span></span></div><div class="mobile-search-meta"><span data-mobile-search-plan></span><span data-mobile-search-count></span></div><button type="button" class="results-rerun" data-stop-search>停止搜索</button>`;
         bar = empty.querySelector(".mobile-search-progress");
       }
       empty.querySelector("strong").textContent = total ? `${current} / ${total}` : "准备中";
@@ -474,11 +475,12 @@
       empty.querySelector("[data-mobile-search-plan]").textContent = planName === "正在准备查询计划" ? planName : `当前：${planName}`;
       empty.querySelector("[data-mobile-search-count]").textContent = Number.isFinite(candidateCount) ? `${candidateCount} 位候选` : "等待候选";
     } else {
+      const stopped = statusText.startsWith("已停止搜索");
       const failed = status?.classList.contains("error");
       const noMatch = status?.classList.contains("success") && statusText.startsWith("没有找到");
-      const title = failed ? "搜索未完成" : noMatch ? "没有匹配的候选" : "还没有推荐结果";
+      const title = stopped ? "搜索已停止" : failed ? "搜索未完成" : noMatch ? "没有匹配的候选" : "还没有推荐结果";
       empty.innerHTML = `${ICONS.results}<h2>${title}</h2><p></p>`;
-      empty.querySelector("p").textContent = failed || noMatch
+      empty.querySelector("p").textContent = stopped || failed || noMatch
         ? statusText : "先在“因子”中选择条件、确认星级并开始搜索。";
     }
   }
@@ -1469,7 +1471,8 @@
       event.preventDefault();
       finishColorDrag(inputId, ui, true);
     }, { capture: true, passive: false });
-    ui.root.addEventListener("change", () => {
+    ui.root.addEventListener("change", (event) => {
+      if (event.target.id === "guide-style") recognitionPage = 0;
       scrollPositions.set(activePage, ui.body.scrollTop);
     }, true);
     ui.root.addEventListener("click", (event) => {
@@ -1558,7 +1561,11 @@
       const wasBusy = awaitingResults;
       awaitingResults = Boolean(event.detail?.busy);
       ensureEmptyResults(ui, Boolean(ui.root.getElementById("results-section")));
-      if (wasBusy !== awaitingResults) updateNavigation(ui);
+      if (wasBusy !== awaitingResults || event.detail?.preview) updateNavigation(ui);
+    });
+    ui.root.addEventListener("uma-seed-guide-preview", () => {
+      updateRecognitionActionBar(ui, ui.root.getElementById("guide-output"));
+      updateRecognitionPagination(ui, true);
     });
     ui.root.addEventListener("uma-seed-render-start", (event) => {
       closeFactorEditor(ui);
@@ -1580,7 +1587,7 @@
     });
 
     // The renderer replaces only data-seed-control sections. Settings persist
-    // across renders, and the two events above cover controls and search results.
+    // across renders, and the events above cover controls, guide previews and results.
     ensureAppSettingsSection(ui);
     ensureDataStatementSection(ui);
     mapSections(ui);

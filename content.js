@@ -17,6 +17,8 @@
   const MANY_FACTOR_COOLDOWN_THRESHOLD = 15;
   const ROLE_PAGE_SIZE = 4;
   const RESULT_LIMIT = 80;
+  const CARD_BATCH_SIZE = 10;
+  const SEARCH_DEPTHS = [2, 3, 4, 8, ranking.MAX_SEARCH_DEPTH];
   const CLOSED_PANEL_RETENTION_MS = 5 * 60_000;
   const searchGuard = requestGuard?.createSearchRequestGuard();
   let cooldownRenderTimer = null;
@@ -66,9 +68,13 @@
     quickFactorText: "",
     recognition: null,
     recognitionBatches: [],
+    useGuideOrder: true,
     recognitionNotice: null,
     importUndo: null,
     depth: 2,
+    highQuality: false,
+    resultContext: null,
+    searchController: null,
     filterFull: true,
     forceRefresh: false,
     status: "正在读取简中因子目录…",
@@ -85,6 +91,7 @@
     if (!resolver) return;
     pending.delete(message.requestId);
     clearTimeout(resolver.timer);
+    resolver.cleanup();
     if (message.ok) resolver.resolve(message.result);
     else {
       const detail = message.error && typeof message.error === "object"
@@ -96,14 +103,22 @@
     }
   });
 
-  function bridgeRequest(action, payload = {}) {
+  function bridgeRequest(action, payload = {}, signal) {
+    signal?.throwIfAborted();
     const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(requestId);
-        reject(new Error("请求超时；请刷新吗哩吗哩页面后重试"));
-      }, 30000);
-      pending.set(requestId, { resolve, reject, timer });
+      const cleanup = () => signal?.removeEventListener("abort", abort);
+      const cancel = error => {
+        if (!pending.delete(requestId)) return;
+        clearTimeout(timer);
+        cleanup();
+        if (action === "SEARCH_PAGE") window.postMessage({ channel: REQUEST_CHANNEL, requestId, action: "CANCEL_SEARCH_PAGE" }, "*");
+        reject(error);
+      };
+      const abort = () => cancel(signal.reason);
+      const timer = setTimeout(() => cancel(new Error("请求超时；请刷新吗哩吗哩页面后重试")), 30000);
+      pending.set(requestId, { resolve, reject, timer, cleanup });
+      signal?.addEventListener("abort", abort, { once: true });
       window.postMessage({ channel: REQUEST_CHANNEL, requestId, action, payload }, "*");
     });
   }
@@ -118,7 +133,21 @@
   }
 
   function clampDepth(value) {
-    return Math.min(3, Math.max(1, Number(value) || 2));
+    // Migrate old settings to the closest preset, preferring fewer pages on ties.
+    const pages = Math.min(ranking.MAX_SEARCH_DEPTH, Math.max(2, Number(value) || 2));
+    return SEARCH_DEPTHS.reduce((best, n) => Math.abs(n - pages) < Math.abs(best - pages) ? n : best);
+  }
+
+  function effectiveDepth() {
+    // Keep the ordinary selection intact while high quality is enabled.
+    return state.highQuality ? ranking.MAX_SEARCH_DEPTH : state.depth;
+  }
+
+  function renderDepthOptions(depth) {
+    return SEARCH_DEPTHS.map(pages => {
+      const limit = pages * ranking.SEARCH_PAGE_SIZE;
+      return `<option value="${pages}" title="每组最多 ${limit} 位"${depth === pages ? " selected" : ""}>${pages} 页</option>`;
+    }).join("");
   }
 
   function cooldownSeconds() {
@@ -160,6 +189,7 @@
     return {
       colorOrder: [...state.colorOrder],
       depth: state.depth,
+      highQuality: state.highQuality,
       filterFull: state.filterFull
     };
   }
@@ -172,16 +202,17 @@
   }
 
   function preferenceDocument() {
-    return { ...persistentPreferenceDocument(), ...sessionPreferenceDocument() };
+    return { ...persistentPreferenceDocument(), ...sessionPreferenceDocument(), depth: effectiveDepth() };
   }
 
   function savePreferences() {
+    if (state.resultContext) updateActionBar();
     if (globalThis.__UMA_SEED_ANDROID_APP__ && chrome.storage.session) {
       chrome.storage.local.set({ [STORAGE_KEY]: persistentPreferenceDocument() });
       chrome.storage.session.set({ [SESSION_STORAGE_KEY]: sessionPreferenceDocument() });
       return;
     }
-    chrome.storage.local.set({ [STORAGE_KEY]: preferenceDocument() });
+    chrome.storage.local.set({ [STORAGE_KEY]: { ...persistentPreferenceDocument(), ...sessionPreferenceDocument() } });
   }
 
   async function loadPreferences() {
@@ -199,6 +230,7 @@
       chrome.storage.local.set({ [STORAGE_KEY]: {
         colorOrder: persistent.colorOrder,
         depth: persistent.depth,
+        highQuality: persistent.highQuality,
         filterFull: persistent.filterFull
       } });
       chrome.storage.session.set({ [SESSION_STORAGE_KEY]: {
@@ -213,6 +245,7 @@
         .map(String)
     );
     state.depth = clampDepth(stored.depth);
+    state.highQuality = stored.highQuality === true;
     state.filterFull = stored.filterFull !== false;
     for (const factor of Array.isArray(stored.desiredFactors) ? stored.desiredFactors : []) {
       if (factor && factor.type !== undefined && factor.num !== undefined) {
@@ -766,6 +799,7 @@
         merged.set(key, { ...item, factor: { ...(item.factor || item) } });
         continue;
       }
+      current.explicitTier = recognizer.mergeGuideTiers(current.explicitTier, item.explicitTier);
       if (item.explicitTotal) {
         current.minStars = current.explicitTotal
           ? Math.max(current.minStars, item.minStars)
@@ -782,10 +816,47 @@
     return [...merged.values()];
   }
 
-  function plannedRecognitionTiers(items) {
-    const newItems = items.filter((item) => !state.selected.has(recognitionItemKey(item)));
-    const planned = recognizer?.planSequentialSkillTiers?.(newItems) || [];
-    return new Map(newItems.map((item, index) => [recognitionItemKey(item), planned[index] ?? 1]));
+  function planRecognition(items) {
+    const added = items.filter(item => !state.selected.has(recognitionItemKey(item)));
+    const labelled = items.some(item => item.explicitTier != null);
+    const sequential = labelled ? [] : recognizer.planSequentialSkillTiers(added);
+    const tierByKey = new Map(added.map((item, i) => [
+      recognitionItemKey(item), item.explicitTier ?? (state.useGuideOrder ? sequential[i] : null) ?? 1
+    ]));
+    return {
+      tierByKey, labelled,
+      canUseOrder:sequential.some(tier => tier != null),
+      retained:items.length - added.length,
+      unlabelled:added.filter(item => item.explicitTier == null).length
+    };
+  }
+
+  function renderGuidePriorities(plan) {
+    if (plan.canUseOrder) {
+      const help = state.useGuideOrder ? "前 10 项高，第 11–20 项中，其余低" : "新增技能都设为高";
+      return `<div class="guide-order">
+        <label class="toggle"><input id="use-guide-order" type="checkbox" aria-describedby="guide-order-help" ${state.useGuideOrder ? "checked" : ""}>按技能顺序分档</label>
+        <span id="guide-order-help">${help}</span>
+      </div>`;
+    }
+    if (!plan.labelled) return "";
+    const notes = ["按攻略标注分档"];
+    if (plan.unlabelled) notes.push("未标注的新项设为高");
+    if (plan.retained) notes.push(`${plan.retained} 项沿用已选优先级`);
+    return `<p class="helper">${notes.join("，")}。</p>`;
+  }
+
+  function recognizedSelection(item, tierByKey) {
+    const key = recognitionItemKey(item);
+    const current = state.selected.get(key);
+    return {
+      ...(item.factor || item),
+      tier: current ? ranking.clampTier(current.tier, 1, true) : tierByKey.get(key) ?? 1,
+      minStars: item.explicitTotal ? ranking.clampFactorStars(item.minStars) : current?.minStars ?? 1,
+      minSelfStars: item.explicitSelf
+        ? ranking.clampSelfStars(item.minSelfStars)
+        : current?.minSelfStars ?? ranking.DEFAULT_SELF_STARS
+    };
   }
 
   function newRecognitionSkillCount(items) {
@@ -795,18 +866,20 @@
     }).length;
   }
 
+  function recognitionList(items, plan) {
+    const tier = item => state.selected.get(recognitionItemKey(item))?.tier ?? plan.tierByKey.get(recognitionItemKey(item));
+    return [...items].sort((a, b) => ranking.tierPriorityRank(tier(a)) - ranking.tierPriorityRank(tier(b)))
+      .map(item => renderRecognitionItem(item, plan.tierByKey)).join("");
+  }
+
   function renderRecognitionItem(item, tierByKey) {
     const factor = item.factor || item;
     const key = recognitionItemKey(item);
     const meta = factorVisualMeta(factor);
     const current = key ? state.selected.get(key) : null;
-    const totalStars = item.explicitTotal ? item.minStars : current?.minStars ?? 1;
-    const selfStars = item.explicitSelf ? item.minSelfStars : current?.minSelfStars ?? ranking.DEFAULT_SELF_STARS;
+    const { minStars: totalStars, minSelfStars: selfStars, tier: plannedTier } = recognizedSelection(item, tierByKey);
     const totalNote = item.explicitTotal ? "" : current ? " 保留当前" : " 默认";
     const selfNote = item.explicitSelf ? "" : current ? " 保留当前" : " 默认";
-    const plannedTier = current
-      ? ranking.clampTier(current.tier, 1, true)
-      : tierByKey.get(key) ?? 1;
     const tierNote = current ? " 保留当前" : " 本轮预排";
     return `<div class="recognition-item" style="--factor-color:${meta.color};--factor-soft:${meta.soft}" title="${escapeHtml(item.sourceText || factor.name)}">
       <div><div class="recognition-name">${escapeHtml(factor.name)}</div><div class="recognition-kind">${escapeHtml(selectedFactorSubtitle(factor))} · ${recognitionMatchLabel(item.matchKind)}</div></div>
@@ -833,9 +906,15 @@
     const warnings = Array.isArray(result.warnings) ? result.warnings : [];
     const errors = Array.isArray(result.errors) ? result.errors : [];
     const cumulative = mergeRecognitionItems(resolved);
-    const tierByKey = plannedRecognitionTiers(cumulative);
-    const skillCount = newRecognitionSkillCount(cumulative);
-    const items = resolved.map((item) => renderRecognitionItem(item, tierByKey)).join("");
+    const plan = planRecognition(cumulative);
+    const previewKeys = new Set(resolved.map(recognitionItemKey));
+    const items = recognitionList(cumulative.filter(item => previewKeys.has(recognitionItemKey(item))), plan);
+    const styles = result.styles || [];
+    const stylePicker = styles.length ? `<label class="field-label">攻略跑法${result.hasCommon ? "（含通用技能）" : ""}
+      <select class="select" id="guide-style">
+        <option value="" ${result.hasCommon ? "" : "disabled"} ${!result.style ? "selected" : ""}>${result.hasCommon ? "仅通用" : "请选择跑法"}</option>
+        ${styles.map(style => `<option value="${escapeHtml(style)}" ${style === result.style ? "selected" : ""}>${escapeHtml(style)}</option>`).join("")}
+      </select></label>` : "";
     const ambiguityBlocks = ambiguous.map((item) => {
       const candidates = (item.candidates || []).map((candidate) => candidate?.factor?.name || candidate?.name).filter(Boolean);
       return `<div class="recognition-issue"><b>“${escapeHtml(item.sourceText || item.text || "未命名片段")}”存在歧义</b>${candidates.length ? `可能是：${escapeHtml(candidates.join("、"))}。` : "请补全正式因子名。"}</div>`;
@@ -843,17 +922,21 @@
     const unknownBlocks = renderRecognitionIssueSummary("未识别片段", unknown.map((item) => (
       typeof item === "string" ? item : item?.sourceText || item?.text || item?.normalized || recognitionMessage(item)
     )));
-    const warningBlocks = renderRecognitionIssueSummary("已忽略无效片段", warnings);
+    const missed = warnings.filter(w => w.code === "table-required");
+    const warningBlocks = renderRecognitionIssueSummary("未识别的必学项，请手动核对", missed)
+      + renderRecognitionIssueSummary("识别提示", warnings.filter(w => w.code !== "table-required"));
     const errorBlocks = errors.map((item) => `<div class="recognition-issue error" role="alert"><b>无法应用</b>${escapeHtml(recognitionMessage(item))}</div>`).join("");
-    const canApply = Boolean(result.canApply && resolved.length && !errors.length);
+    const canApply = currentRecognitionReady();
     return `<div class="recognition-feedback" id="recognition-feedback" aria-live="polite">
       <div class="recognition-summary"><span>识别 ${resolved.length} 项</span><span>歧义 ${ambiguous.length} · 未识别 ${unknown.length} · 忽略 ${warnings.length}</span></div>
-      <div class="recognition-tier-note"><b>自动排序：</b>${skillCount >= 20 ? "前 10 项高 · 第 11–20 项中 · 其余低" : `新增技能 ${skillCount} 项 · 本轮均为高`}；已有手动优先级不变。</div>
-      ${items ? `<div class="recognition-list">${items}</div>` : '<div class="recognition-issue error" role="alert"><b>没有识别到可用因子</b>请补充更完整的因子名称后重试。</div>'}
+      ${stylePicker}
+      ${renderGuidePriorities(plan)}
+      ${items ? `<div class="recognition-list">${items}</div>` : styles.length && !result.style ? "" : '<div class="recognition-issue error" role="alert"><b>没有识别到可用因子</b>请补充更完整的因子名称后重试。</div>'}
       ${ambiguityBlocks}${unknownBlocks}${warningBlocks}${errorBlocks}
+      ${canApply ? `<button class="recognition-apply" type="button" id="import-guide">${missed.length || state.recognitionBatches.some(b => b.missed.length) ? "导入已识别" : "直接导入"} ${cumulative.length} 项${state.recognitionBatches.length ? "（含待导入）" : ""}</button>` : ""}
       <div class="recognition-preview-actions">
         <button class="recognition-cancel" id="cancel-factor-recognition" type="button">返回修改</button>
-        <button class="recognition-apply" id="stage-factor-recognition" type="button" ${canApply ? "" : "disabled"}>加入待导入 · ${resolved.length} 项</button>
+        <button class="recognition-apply" id="stage-factor-recognition" type="button" ${canApply ? "" : "disabled"}>${missed.length ? "仅加入已识别" : "加入待导入"} · ${resolved.length} 项</button>
       </div>
     </div>`;
   }
@@ -861,15 +944,16 @@
   function renderPendingRecognition() {
     const items = mergeRecognitionItems();
     if (!items.length) return "";
-    const tierByKey = plannedRecognitionTiers(items);
+    const plan = planRecognition(items);
     const skillCount = newRecognitionSkillCount(items);
     return `<div class="recognition-draft" id="recognition-draft" aria-live="polite">
       <div class="recognition-summary"><span>待导入 ${state.recognitionBatches.length} 段 · ${items.length} 项</span><span>新增技能 ${skillCount} 项</span></div>
-      <div class="recognition-tier-note"><b>本轮累计优先级：</b>${skillCount >= 20 ? "前 10 项高，第 11–20 项中，第 21 项以后低" : "技能不足 20 个，全部为高"}；重复因子已合并。</div>
-      <details class="recognition-details"><summary>查看累计清单</summary><div class="recognition-list">${items.map((item) => renderRecognitionItem(item, tierByKey)).join("")}</div></details>
+      ${state.recognition ? "" : renderGuidePriorities(plan)}
+      ${renderRecognitionIssueSummary("未导入的必学项，请手动核对", state.recognitionBatches.flatMap(batch => batch.missed))}
+      <details class="recognition-details"><summary>查看累计清单</summary><div class="recognition-list">${recognitionList(items, plan)}</div></details>
       <div class="recognition-preview-actions">
         <button class="recognition-cancel" id="clear-pending-recognition" type="button">清空待导入</button>
-        <button class="recognition-apply" id="apply-pending-recognition" type="button">应用全部 ${items.length} 项</button>
+        <button class="recognition-apply" id="apply-pending-recognition" type="button" ${state.quickFactorText.trim() ? "disabled" : ""}>应用全部 ${items.length} 项</button>
       </div>
     </div>`;
   }
@@ -880,9 +964,8 @@
     return `<div class="quick-recognizer">
       <div class="recognizer-head"><div><label class="recognizer-label" for="bulk-factor-input">粘贴攻略技能清单</label><p class="recognizer-helper" id="bulk-factor-help">支持多段累计、繁中转换和 OCR 容错。</p></div><span class="recognizer-kicker">${ready ? "本地解析" : "尚未就绪"}</span></div>
       <textarea class="recognizer-textarea" id="bulk-factor-input" aria-describedby="bulk-factor-help" placeholder="例如：毅力9本体3，英里9本体3，心头一击，位置感打基础点燃青春智，URA剧本" ${ready ? "" : "disabled"}>${escapeHtml(state.quickFactorText)}</textarea>
-      <div class="recognizer-actions"><span class="recognizer-hint">未写星级：家系 1★ · 本体 0★；20 项以上按原文顺序自动分级。</span><button class="recognizer-button" id="recognize-factor-text" type="button" ${disabled ? "disabled" : ""}>${ICONS.scan}识别并预览</button></div>
-      ${renderPendingRecognition()}
-      ${renderRecognitionPreview()}
+      <div class="recognizer-actions"><span class="recognizer-hint">未写星级：家系 1★ · 本体 0★；优先采用攻略标注，已有优先级不变。</span><button class="recognizer-button" id="recognize-factor-text" type="button" ${disabled ? "disabled" : ""}>${ICONS.scan}识别并预览</button></div>
+      <div id="guide-output">${renderPendingRecognition()}${renderRecognitionPreview()}</div>
     </div>`;
   }
 
@@ -913,7 +996,7 @@
   }
 
   function renderBreakdown(item) {
-    return state.colorOrder.map((colorId) => {
+    return (state.resultContext?.colorOrder || state.colorOrder).map((colorId) => {
       const value = item.breakdown[colorId];
       if (!value) return "";
       const meta = COLOR_META[colorId];
@@ -925,13 +1008,16 @@
     const requestedKeys = new Set(
       item.matches.map((match) => ranking.factorKey(match.type, match.num))
     );
-    const otherColorOrder = state.colorOrder.filter((colorId) => colorId !== "blue" && colorId !== "red");
+    const otherColorOrder = (state.resultContext?.colorOrder || state.colorOrder).filter((colorId) => colorId !== "blue" && colorId !== "red");
     const displayColorOrder = ["blue", "red", ...otherColorOrder];
     const requestedByColor = new Map(displayColorOrder.map((colorId) => [colorId, []]));
     for (const match of item.matches) {
       const matchMeta = factorVisualMeta(match);
       const matchName = match.virtualGold ? `${match.name} → ${match.lowerSkillName}` : match.name;
-      const chip = `<span class="match-chip selected-factor ${match.meetsThreshold ? "" : "shortfall"}" style="--factor-color:${matchMeta.color};--factor-soft:${matchMeta.soft}"><span class="factor-chip-name">${match.tier === ranking.REQUIRED_TIER ? "必需 · " : ""}${escapeHtml(matchName)}</span><span class="factor-chip-stars">家系 ${match.stars}★ · 本体 ${match.selfStars}★${match.meetsThreshold ? "" : " · 未达标"}</span></span>`;
+      const gaps = [];
+      if (!match.meetsTotalThreshold) gaps.push(`家系差${match.minStars - match.stars}★`);
+      if (!match.meetsSelfThreshold) gaps.push(`本体差${match.minSelfStars - match.selfStars}★`);
+      const chip = `<span class="match-chip selected-factor ${match.meetsThreshold ? "" : "shortfall"}" style="--factor-color:${matchMeta.color};--factor-soft:${matchMeta.soft}"><span class="factor-chip-name">${match.tier === ranking.REQUIRED_TIER ? "必需 · " : ""}${escapeHtml(matchName)}</span><span class="factor-chip-stars">家系 ${match.stars}★ · 本体 ${match.selfStars}★${gaps.length ? " · " + gaps.join(" · ") : ""}</span></span>`;
       if (!requestedByColor.has(match.colorId)) requestedByColor.set(match.colorId, []);
       requestedByColor.get(match.colorId).push(chip);
     }
@@ -958,7 +1044,11 @@
     ]);
     const requestedOther = otherColorOrder.flatMap((colorId) => requestedByColor.get(colorId) || []);
     const additionalOther = otherColorOrder.flatMap((colorId) => additionalByColor.get(colorId) || []);
-    const primaryFactors = [...blueRed, ...requestedOther];
+    const missing = item.misses.map(factor => {
+      const meta = factorVisualMeta(factor);
+      return `<span class="match-chip selected-factor shortfall" style="--factor-color:${meta.color};--factor-soft:${meta.soft}"><span class="factor-chip-name">${factor.tier === ranking.REQUIRED_TIER ? "必需 · " : ""}${escapeHtml(factor.name)}</span><span class="factor-chip-stars">未找到</span></span>`;
+    });
+    const primaryFactors = [...blueRed, ...requestedOther, ...missing];
     return `${primaryFactors.length ? `<div class="result-factor-group base-factors"><div class="factor-chip-list">${primaryFactors.join("")}</div></div>` : ""}
       ${additionalOther.length ? `<div class="result-factor-group other-factors"><div class="result-factor-label result-other-heading"><b>其他因子</b><span>${additionalOther.length} 项，全部展示</span></div><div class="factor-chip-list">${additionalOther.join("")}</div></div>` : ""}`;
   }
@@ -966,9 +1056,15 @@
   function renderResults() {
     if (!state.results.length) return "";
     const count = state.results.length;
+    const { requiredRequestedCount, requestedCount } = state.results[0];
+    const onlyRequired = requiredRequestedCount > 0 && requiredRequestedCount === requestedCount;
+    const scoreLabel = onlyRequired ? "必需达标率" : requiredRequestedCount ? "偏好分" : "综合匹配";
     return `
       <section class="section" id="results-section" data-mobile-section="results">
-        <div class="results-head"><div><h2>推荐列表</h2><p class="helper">综合分仅用于本次偏好内的相对排序。</p></div><div class="results-tools"><div class="result-count" data-total-count="${state.resultTotal}">${count < state.resultTotal ? `前 ${count} / 共 ${state.resultTotal} 位` : `共 ${count} 位候选`}</div><button class="results-rerun" type="button" data-results-rerun>重新搜索</button></div></div>
+        <div class="results-head"><div><h2>推荐列表</h2><p class="helper">${scoreLabel}仅用于本次条件内的相对排序。</p></div><div class="results-tools"><div class="result-count" data-total-count="${state.resultTotal}">${count < state.resultTotal ? `前 ${count} / 共 ${state.resultTotal} 位` : `共 ${count} 位候选`}</div><button class="results-rerun" type="button" data-results-rerun>重新搜索</button></div></div>
+        <p class="helper" id="results-progress" aria-live="polite">${escapeHtml(state.status)}</p>
+        ${state.resultContext?.partial ? '<p class="helper">搜索中断，仅展示已取得的部分结果。</p>' : ""}
+        <p class="helper" id="results-stale" hidden>搜索条件已变更，以下仍为上次结果。</p>
         <div class="result-list">${state.results.map((item, index) => {
           const candidate = item.candidate || {};
           const hero = candidate.hero_card || {};
@@ -995,9 +1091,9 @@
                 <span class="result-rank">#${index + 1}</span>
               </div>
               <div class="result-identity"><div class="result-id">ID ${escapeHtml(id)}</div><div class="result-meta">${escapeHtml(resultMeta)}</div>${item.requiredRequestedCount ? `<div class="result-required">${requiredMissing ? `必需未达标 · ${requiredMissing} 项` : "必需因子已达标"}</div>` : ""}</div>
-              <div class="score"><div class="score-value">${item.score.toFixed(1)}</div><div class="score-label">综合匹配</div><button class="result-copy" type="button" data-copy-id="${escapeHtml(id)}" aria-label="复制好友 ID ${escapeHtml(id)}">${ICONS.copy}<span>复制 ID</span></button></div>
+              <div class="score"><div class="score-value">${item.score.toFixed(1)}</div><div class="score-label">${scoreLabel}</div><button class="result-copy" type="button" data-copy-id="${escapeHtml(id)}" aria-label="复制好友 ID ${escapeHtml(id)}">${ICONS.copy}<span>复制 ID</span></button></div>
             </div>
-            <div class="score-track" role="progressbar" aria-label="综合匹配" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${item.score.toFixed(1)}"><div class="score-fill" style="width:${Math.max(0, Math.min(100, item.score))}%"></div></div>
+            <div class="score-track" role="progressbar" aria-label="${scoreLabel}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${item.score.toFixed(1)}"><div class="score-fill" style="width:${Math.max(0, Math.min(100, item.score))}%"></div></div>
             <div class="breakdown">${renderBreakdown(item)}</div>
             <div class="result-summary">缺少 ${item.misses.length} 项 · 家系不足 ${totalShortfallCount} 项 · 本体不足 ${selfShortfallCount} 项</div>
             <div class="match-list">${renderResultFactors(item)}</div>
@@ -1011,7 +1107,7 @@
   let renderedOrder = "";
 
   function refreshResults() {
-    const order = state.colorOrder.join(",");
+    const order = (state.resultContext?.colorOrder || state.colorOrder).join(",");
     if (renderedResults === state.results && renderedOrder === order) return;
     shadow.getElementById("results-section")?.remove();
     if (state.results.length && !state.open) {
@@ -1030,9 +1126,7 @@
       detail: { scrollTop: renderScrollTop }
     }));
     const selectedCount = state.selected.size;
-    const hasRecognitionWork = Boolean(
-      state.recognitionBatches.length || state.recognition || state.quickFactorText.trim()
-    );
+    const hasRecognitionWork = Boolean(state.recognitionBatches.length || state.recognition || state.quickFactorText.trim());
     const activeMeta = activeFactorVisualMeta();
     const controls = document.createElement("template");
     controls.innerHTML = `
@@ -1051,7 +1145,8 @@
       <section class="section" data-seed-control>
         <div class="section-head"><div><h2>4. 搜索范围</h2><p class="helper">会在已选角色内合并默认池、高优先组合与单因子候选，再统一重排。</p></div></div>
         <div class="settings">
-          <label class="field-label">每组候选页数<select class="select" id="depth"><option value="1" ${state.depth === 1 ? "selected" : ""}>1 页 · 最多 20 位</option><option value="2" ${state.depth === 2 ? "selected" : ""}>2 页 · 最多 40 位（推荐）</option><option value="3" ${state.depth === 3 ? "selected" : ""}>3 页 · 最多 60 位</option></select></label>
+          <label class="field-label">每组候选页数<select class="select" id="depth" ${state.highQuality ? "disabled" : ""}>${renderDepthOptions(effectiveDepth())}</select></label>
+          <label class="field-label" style="grid-column:1/-1"><span class="toggle"><input id="high-quality" type="checkbox" ${state.highQuality ? "checked" : ""}>高质量搜索 · 每组最多 15 页，额外补查</span></label>
           <label class="field-label">候选可用性<span class="toggle"><input id="filter-full" type="checkbox" ${state.filterFull ? "checked" : ""}>排除关注人数已满</span></label>
           <label class="field-label">候选缓存<span class="toggle"><input id="force-refresh" type="checkbox" ${state.forceRefresh ? "checked" : ""}>本次强制刷新</span></label>
         </div>
@@ -1081,13 +1176,20 @@
       ? "正在汇总并评分…"
       : remainingCooldown > 0 ? `请稍候 ${remainingCooldown} 秒` : "开始寻找合适种马";
     const rerun = shadow.querySelector("[data-results-rerun]");
-    if (rerun) rerun.disabled = elements.searchButton.disabled;
+    if (rerun) {
+      rerun.disabled = !state.busy && elements.searchButton.disabled;
+      rerun.textContent = state.busy ? "停止搜索" : "重新搜索";
+    }
+    const notice = shadow.getElementById("results-stale");
+    if (notice) notice.hidden = state.resultContext?.signature === JSON.stringify(preferenceDocument());
+    const progress = shadow.getElementById("results-progress");
+    if (progress) progress.textContent = state.status;
     scheduleCooldownRender();
   }
 
-  function notifySearchStatus() {
+  function notifySearchStatus(preview = false) {
     updateActionBar();
-    shadow.dispatchEvent(new CustomEvent("uma-seed-search-status", { detail: { busy: state.busy } }));
+    shadow.dispatchEvent(new CustomEvent("uma-seed-search-status", { detail: { busy: state.busy, preview } }));
   }
 
   function moveColor(colorId, delta) {
@@ -1224,9 +1326,21 @@
     shadow.getElementById("recognition-notice")?.remove();
   }
 
-  function recognizeQuickFactorText() {
+  let recognitionTimer;
+  function refreshGuideOutput() {
+    // Keep the textarea and its IME composition intact while only the preview changes.
+    const output = shadow.getElementById("guide-output");
+    if (!output) return;
+    output.innerHTML = renderPendingRecognition() + renderRecognitionPreview();
+    bindGuideOutput();
+    shadow.dispatchEvent(new CustomEvent("uma-seed-guide-preview"));
+  }
+
+  function recognizeQuickFactorText(style = state.recognition?.style, automatic = false) {
+    clearTimeout(recognitionTimer);
     const input = shadow.getElementById("bulk-factor-input");
-    state.quickFactorText = String(input?.value || state.quickFactorText || "");
+    state.quickFactorText = String(input?.value ?? state.quickFactorText);
+    if (!state.quickFactorText.trim()) return;
     if (!state.importUndo) state.recognitionNotice = null;
     if (!recognizer?.buildCatalogIndex || !state.factors.length) {
       state.recognition = null;
@@ -1238,10 +1352,14 @@
       state.factorIndex ??= recognizer.buildCatalogIndex(state.factors, {
         aliases: traditionalNameMap?.buildAliases?.(state.factors) || []
       });
-      state.recognition = recognizer.recognizeFactorText(state.quickFactorText, state.factorIndex);
+      state.recognition = recognizer.recognizeFactorText(state.quickFactorText, state.factorIndex, { style });
     } catch (error) {
       state.recognition = null;
       state.recognitionNotice = { kind: "error", message: error instanceof Error ? error.message : String(error) };
+    }
+    if (automatic && state.recognition) {
+      refreshGuideOutput();
+      return;
     }
     render();
     setTimeout(() => {
@@ -1252,14 +1370,22 @@
     }, 0);
   }
 
-  function stageRecognizedFactors() {
+  function currentRecognitionReady() {
     const result = state.recognition;
-    const resolved = Array.isArray(result?.resolved) ? result.resolved : [];
-    if (!result?.canApply || !resolved.length || (result.errors || []).length) return;
+    return Boolean(result?.canApply && result.resolved?.length && !result.errors?.length &&
+      !result.ambiguous?.length && !result.unknown?.length);
+  }
+
+  function stageRecognizedFactors() {
+    if (!currentRecognitionReady()) return;
+    const result = state.recognition;
+    const resolved = result.resolved;
     state.recognitionBatches.push({
+      missed: (result.warnings || []).filter(w => w.code === "table-required"),
       resolved: resolved.map((item) => ({ ...item, factor: { ...(item.factor || item) } }))
     });
     state.recognition = null;
+    clearTimeout(recognitionTimer);
     state.quickFactorText = "";
     state.recognitionNotice = {
       kind: "success",
@@ -1270,8 +1396,10 @@
   }
 
   function clearPendingRecognition() {
+    clearTimeout(recognitionTimer);
     const count = mergeRecognitionItems().length;
     state.recognitionBatches = [];
+    state.useGuideOrder = true;
     state.recognition = null;
     state.recognitionNotice = count
       ? { kind: "success", message: `已清空 ${count} 个待导入因子，当前已选因子不受影响。` }
@@ -1280,11 +1408,14 @@
     setTimeout(() => shadow.getElementById("bulk-factor-input")?.focus(), 0);
   }
 
-  function applyPendingRecognizedFactors() {
-    const resolved = mergeRecognitionItems();
+  function applyPendingRecognizedFactors(includePreview = false) {
+    const preview = includePreview ? state.recognition : null;
+    if (includePreview && !currentRecognitionReady()) return;
+    if (!includePreview && state.quickFactorText.trim()) return;
+    const resolved = mergeRecognitionItems(preview?.resolved);
     if (!resolved.length) return;
     const before = cloneSelectedMap();
-    const tierByKey = plannedRecognitionTiers(resolved);
+    const { tierByKey } = planRecognition(resolved);
     let added = 0;
     let updated = 0;
     let unchanged = 0;
@@ -1293,18 +1424,7 @@
       if (factor?.type === undefined || factor?.num === undefined) continue;
       const key = ranking.factorKey(factor.type, factor.num);
       const current = state.selected.get(key);
-      const next = {
-        ...factor,
-        tier: current
-          ? ranking.clampTier(current.tier, 1, true)
-          : tierByKey.get(key) ?? 1,
-        minStars: item.explicitTotal
-          ? ranking.clampFactorStars(item.minStars)
-          : current ? ranking.clampFactorStars(current.minStars) : 1,
-        minSelfStars: item.explicitSelf
-          ? ranking.clampSelfStars(item.minSelfStars)
-          : current ? ranking.clampSelfStars(current.minSelfStars) : ranking.DEFAULT_SELF_STARS
-      };
+      const next = recognizedSelection(item, tierByKey);
       if (!current) added += 1;
       else if (
         current.minStars !== next.minStars ||
@@ -1316,9 +1436,11 @@
     }
     const changed = added + updated;
     state.importUndo = changed ? { kind: "import", selected: before } : null;
-    const batchCount = state.recognitionBatches.length;
+    const batchCount = state.recognitionBatches.length + (preview ? 1 : 0);
     state.recognitionBatches = [];
+    state.useGuideOrder = true;
     state.recognition = null;
+    clearTimeout(recognitionTimer);
     state.quickFactorText = "";
     state.recognitionNotice = {
       kind: "success",
@@ -1336,6 +1458,7 @@
     state.selected = cloneSelectedMap(undo.selected);
     if (undoKind === "reset") {
       state.results = Array.isArray(undo.results) ? undo.results : [];
+      state.resultContext = undo.resultContext;
       state.resultTotal = undo.resultTotal ?? state.results.length;
       state.status = undo.status || "已恢复重置前的因子选择。";
       state.statusKind = undo.statusKind || "neutral";
@@ -1363,14 +1486,18 @@
       selected: before,
       results: state.results,
       resultTotal: state.resultTotal,
+      resultContext: state.resultContext,
       status: state.status,
       statusKind: state.statusKind
     } : null;
     state.selected.clear();
+    state.resultContext = null;
     state.results = [];
     state.resultTotal = 0;
     state.recognition = null;
     state.recognitionBatches = [];
+    state.useGuideOrder = true;
+    clearTimeout(recognitionTimer);
     state.quickFactorText = "";
     state.importUndo = undo;
     state.recognitionNotice = {
@@ -1438,6 +1565,25 @@
     });
   }
 
+  function bindGuideOutput() {
+    shadow.getElementById("guide-style")?.addEventListener("change", event => {
+      recognizeQuickFactorText(event.target.value);
+    });
+    shadow.getElementById("use-guide-order")?.addEventListener("change", event => {
+      state.useGuideOrder = event.target.checked;
+      render();
+    });
+    shadow.getElementById("cancel-factor-recognition")?.addEventListener("click", () => {
+      state.recognition = null;
+      render();
+      setTimeout(() => shadow.getElementById("bulk-factor-input")?.focus(), 0);
+    });
+    shadow.getElementById("stage-factor-recognition")?.addEventListener("click", stageRecognizedFactors);
+    shadow.getElementById("clear-pending-recognition")?.addEventListener("click", clearPendingRecognition);
+    shadow.getElementById("apply-pending-recognition")?.addEventListener("click", () => applyPendingRecognizedFactors());
+    shadow.getElementById("import-guide")?.addEventListener("click", () => applyPendingRecognizedFactors(true));
+  }
+
   function bindRenderedEvents() {
     const restoreCatalogSearchFocus = (inputId, placeCaret = false) => {
       if (shadow.host.dataset.mobileUi === "true") return;
@@ -1447,33 +1593,32 @@
     };
     const bulkInput = shadow.getElementById("bulk-factor-input");
     const recognizeButton = shadow.getElementById("recognize-factor-text");
-    bulkInput?.addEventListener("input", () => {
+    const updateGuideText = (event) => {
+      clearTimeout(recognitionTimer);
       state.quickFactorText = bulkInput.value;
       recognizeButton.disabled = bulkInput.disabled || !bulkInput.value.trim();
-      if (state.recognition) {
+      if (state.recognition || state.recognitionBatches.length) {
         state.recognition = null;
-        shadow.getElementById("recognition-feedback")?.remove();
+        refreshGuideOutput();
       }
       if (state.recognitionNotice?.kind === "error" && !state.importUndo) {
         state.recognitionNotice = null;
         shadow.getElementById("recognition-notice")?.remove();
       }
-    });
+      if (!recognizeButton.disabled && !event?.isComposing) {
+        recognitionTimer = setTimeout(() => recognizeQuickFactorText(undefined, true), 180);
+      }
+    };
+    bulkInput?.addEventListener("input", updateGuideText);
+    bulkInput?.addEventListener("compositionend", updateGuideText);
     bulkInput?.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !recognizeButton?.disabled) {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.isComposing && !recognizeButton?.disabled) {
         event.preventDefault();
         recognizeQuickFactorText();
       }
     });
-    recognizeButton?.addEventListener("click", recognizeQuickFactorText);
-    shadow.getElementById("cancel-factor-recognition")?.addEventListener("click", () => {
-      state.recognition = null;
-      render();
-      setTimeout(() => shadow.getElementById("bulk-factor-input")?.focus(), 0);
-    });
-    shadow.getElementById("stage-factor-recognition")?.addEventListener("click", stageRecognizedFactors);
-    shadow.getElementById("clear-pending-recognition")?.addEventListener("click", clearPendingRecognition);
-    shadow.getElementById("apply-pending-recognition")?.addEventListener("click", applyPendingRecognizedFactors);
+    recognizeButton?.addEventListener("click", () => recognizeQuickFactorText());
+    bindGuideOutput();
     shadow.getElementById("undo-factor-import")?.addEventListener("click", undoRecognizedFactorImport);
     shadow.getElementById("reset-factors")?.addEventListener("click", resetSelectedFactors);
     const priorityList = shadow.getElementById("priority-list");
@@ -1590,7 +1735,13 @@
       savePreferences();
       render();
     }));
+    shadow.getElementById("high-quality")?.addEventListener("change", (event) => {
+      state.highQuality = event.target.checked;
+      savePreferences();
+      render();
+    });
     shadow.getElementById("depth")?.addEventListener("change", (event) => {
+      if (state.highQuality) return;
       state.depth = clampDepth(event.target.value);
       savePreferences();
     });
@@ -1604,8 +1755,13 @@
   }
 
   async function handleResultClick(event) {
+    if (event.target.closest("[data-stop-search]")) {
+      state.searchController?.abort();
+      return;
+    }
     if (event.target.closest("[data-results-rerun]")) {
-      elements.searchButton.click();
+      if (!state.busy) return searchCandidates();
+      state.searchController?.abort();
       return;
     }
     const button = event.target.closest("[data-copy-id]");
@@ -1629,8 +1785,30 @@
     }
   }
 
-  function responseRecords(response) {
-    return Array.isArray(response?.data?.records) ? response.data.records : [];
+  function responseRecords(response, factorPool) {
+    const records = Array.isArray(response?.data?.records) ? response.data.records : [];
+    if (!factorPool) return records;
+    // The bridge sends read-only, five-field factors. Keep each card's order
+    // and duplicates, but share identical entries across fresh pages. The
+    // lookup lives only for this run, never beyond the page cache's lifetime.
+    for (const record of records) {
+      const factors = record?.hero_card?.factors;
+      if (!Array.isArray(factors)) continue;
+      for (let i = 0; i < factors.length; i++) {
+        const f = factors[i];
+        if (f?.num == null) continue;
+        const variants = factorPool.get(f.num);
+        if (!variants) {
+          factorPool.set(f.num, [f]);
+          continue;
+        }
+        const existing = variants.find(other => other.type === f.type && other.rarity === f.rarity &&
+          other.total_rarity === f.total_rarity && other.name === f.name);
+        if (existing) factors[i] = existing;
+        else if (variants.length < 40) variants.push(f);
+      }
+    }
+    return records;
   }
 
   function apiError(response) {
@@ -1642,7 +1820,7 @@
     if (state.busy || !state.selected.size) return;
     if (!searchGuard) {
       state.statusKind = "error";
-      state.status = "访问保护模块未加载，请重新加载扩展后刷新页面。";
+      state.status = "访问保护模块未加载，请重新打开应用。";
       notifySearchStatus();
       return;
     }
@@ -1653,72 +1831,139 @@
       notifySearchStatus();
       return;
     }
-    state.busy = true;
+    const preferences = preferenceDocument();
+    const signature = JSON.stringify(preferences);
     state.results = [];
+    state.resultContext = null;
     state.resultTotal = 0;
+    const context = {
+      signature, depth: preferences.depth, highQuality: preferences.highQuality,
+      colorOrder: preferences.colorOrder
+    };
+    const controller = new AbortController();
+    state.searchController = controller;
+    state.busy = true;
     state.statusKind = "neutral";
-    const forceRefresh = state.forceRefresh;
-    state.forceRefresh = false;
-    if (forceRefresh) {
+    if (state.forceRefresh) {
+      state.forceRefresh = false;
       searchGuard.clearCache();
       shadow.getElementById("force-refresh").checked = false;
     }
-    state.status = forceRefresh ? "已清空候选缓存，正在重新查询…" : "正在准备候选查询…";
+    state.status = "正在准备候选查询…";
     refreshResults();
     notifySearchStatus();
-    const preferences = preferenceDocument();
     const candidates = new Map();
-    let completed = 0;
-    let cacheHits = 0;
-    try {
-      const plans = ranking.planQueries(preferences, 12);
-      const totalSteps = plans.length * preferences.depth;
-      for (const plan of plans) {
-        for (let page = 1; page <= preferences.depth; page += 1) {
-          state.status = `正在搜索“${plan.label}” · ${Math.min(completed + 1, totalSteps)}/${totalSteps} · 已收集 ${candidates.size} 位候选`;
-          notifySearchStatus();
-          const requestPayload = {
-            filters: plan.filters,
-            cardIds: preferences.cardIds,
-            pageNum: page,
-            pageSize: 20,
-            filterFollowReachLimit: preferences.filterFull
-          };
-          const guarded = await searchGuard.request(
-            requestPayload,
-            () => bridgeRequest("SEARCH_PAGE", requestPayload)
-          );
-          const response = guarded.value;
-          if (guarded.cached) cacheHits += 1;
-          if (response?.code !== 0) throw apiError(response);
-          for (const candidate of responseRecords(response)) {
-            const id = String(candidate.role_id ?? "");
-            if (id) candidates.set(id, candidate);
-          }
-          completed += 1;
-          if (!response?.data?.has_next_page) break;
-        }
+    const scores = new Map();
+    const factorPool = new Map();
+    const scorer = ranking.createSearchScorer(preferences);
+    function visibleResults(limit) {
+      const previousCards = new Map(state.results.map(item => [item.candidate, item]));
+      return ranking.topScores(scores.values(), preferences, limit)
+        .map(item => previousCards.get(item.candidate) || scorer.details(item.candidate));
+    }
+    let eligibleCount = 0;
+    let firstEligibleShown = false;
+    let lastPaint = 0;
+    function eligible(item) {
+      return item?.requiredRequestedCount > 0 && item.requiredSatisfiedCount === item.requiredRequestedCount;
+    }
+    function preview(batch, step, cached) {
+      for (const candidate of batch.records) {
+        const id = String(candidate?.role_id ?? "");
+        if (!id || candidates.get(id) !== candidate) continue;
+        if (eligible(scores.get(id))) eligibleCount--;
+        const item = scorer.summary(candidate);
+        if (item.matchedCount) scores.set(id, item);
+        else scores.delete(id);
+        if (eligible(item)) eligibleCount++;
       }
-      const ranked = ranking.rankCandidates([...candidates.values()], preferences);
-      state.resultTotal = ranked.length;
-      state.results = ranked.slice(0, RESULT_LIMIT);
-      state.statusKind = "success";
-      state.status = state.results.length
-        ? cacheHits
-          ? `已复用 ${cacheHits} 项候选缓存，并按新的颜色与因子优先级重新评分排序；共合并 ${candidates.size} 位候选。`
-          : `已重新查询并合并 ${candidates.size} 位候选，按当前优先级完成评分排序。`
-        : "没有找到带有所选因子的候选，请降低条件或增加搜索页数。";
+      // Cached pages replay in a single burst, so paint them together.
+      if (cached || !scores.size || !state.open || elements.body.hidden) return;
+      const now = Date.now();
+      if (lastPaint && now - lastPaint < 1800 && (!eligibleCount || firstEligibleShown)) return;
+      const next = visibleResults(CARD_BATCH_SIZE);
+      lastPaint = now;
+      if (next.length === state.results.length && next.every((item, i) => item.candidate === state.results[i].candidate)) return;
+      state.results = next;
+      state.resultTotal = scores.size;
+      state.resultContext = { ...context, live: true };
+      firstEligibleShown ||= eligibleCount > 0;
+      refreshResults();
+      notifySearchStatus(true);
+    }
+    let cacheHits = 0;
+    let partial = false;
+    let stopped = false;
+    let expired = false;
+    let discovery;
+    try {
+      searchGuard.beginBatch();
+      discovery = await ranking.discoverCandidates(preferences, candidates, async (plan, page, step, budget) => {
+        controller.signal.throwIfAborted();
+        const payload = {
+          filters: plan.filters,
+          cardIds: preferences.cardIds,
+          pageNum: page,
+          pageSize: ranking.SEARCH_PAGE_SIZE,
+          filterFollowReachLimit: preferences.filterFull
+        };
+        state.status = `正在搜索“${plan.label}” · ${step}/${budget} · 已收集 ${candidates.size} 位候选 · 命中 ${scores.size} 位`;
+        notifySearchStatus();
+        const { value, cached, fetchedAt } = await searchGuard.request(payload,
+          () => bridgeRequest("SEARCH_PAGE", payload, controller.signal), controller.signal);
+        if (value?.code !== 0) {
+          if (value?.code === -101) {
+            expired = true;
+            candidates.clear();
+            scores.clear();
+            searchGuard.clearCache();
+          }
+          throw apiError(value);
+        }
+        if (cached) cacheHits++;
+        return { records: responseRecords(value, cached ? null : factorPool), hasNext: Boolean(value.data?.has_next_page), cached, fetchedAt };
+      }, preview, scorer);
     } catch (error) {
-      state.statusKind = "error";
-      state.status = error?.riskControl
-        ? "接口提示访问过于频繁，本页搜索已暂停 60 秒，请稍后再试。"
-        : error instanceof Error ? error.message : String(error);
+      stopped = controller.signal.aborted && !error?.riskControl && !expired;
+      partial = !stopped;
+      if (partial) {
+        state.statusKind = "error";
+        state.status = error?.riskControl
+          ? "接口提示访问过于频繁，本页搜索已暂停 60 秒，请稍后再试。"
+          : error instanceof Error ? error.message : String(error);
+      }
+    } finally {
+      searchGuard.endBatch();
+    }
+
+    try {
+      state.resultTotal = scores.size;
+      state.results = visibleResults(RESULT_LIMIT);
+      state.resultContext = { ...context, partial, stopped };
+      if (stopped) {
+        state.status = `已停止搜索，保留 ${state.resultTotal} 位候选。`;
+      } else if (!partial) {
+        state.statusKind = "success";
+        const summary = [`命中 ${scores.size} 位候选`, `${preferences.highQuality ? "高质量" : "普通"} · 每组 ${preferences.depth} 页`];
+        if (state.results[0]?.requiredRequestedCount) {
+          summary.push(`必需全部达标 ${eligibleCount} 位`);
+        }
+        if (discovery.focusAdded > 0) summary.push(`补查新增 ${discovery.focusAdded} 位满足关键条件的候选`);
+        if (discovery.focusAdded === 0) {
+          summary.push(discovery.restored ? "补查未新增达标候选，已继续单因子翻页" : "补查未新增达标候选");
+        }
+        if (discovery.extraPages) summary.push(`高质量搜索加查 ${discovery.extraPages} 页，新增 ${discovery.qualityAdded} 位候选`);
+        if (cacheHits) summary.push(`复用 ${cacheHits} 页缓存后重新评分`);
+        state.status = scores.size ? summary.join(" · ")
+          : "没有找到带有所选因子的候选，请调整条件或增加搜索页数。";
+      }
+      refreshResults();
     } finally {
       if (preferences.desiredFactors.length >= MANY_FACTOR_COOLDOWN_THRESHOLD) {
         searchGuard.finishSearch();
       }
       state.busy = false;
-      refreshResults();
+      state.searchController = null;
       notifySearchStatus();
     }
   }

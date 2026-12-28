@@ -9,11 +9,12 @@ const source = new URL('../../browser-extension/', import.meta.url);
 const target = 'app/src/main/assets/hint-finder/';
 const common = ['page-bridge.js', 'ranking.js', 'gold-skill-map.js', 'traditional-name-map.js', 'factor-recognizer.js', 'request-guard.js'];
 const assets = ['app.mjs', 'search.mjs', 'style.css', 'refinement.css', 'desktop.css', 'assets/facets.svg', 'assets/favicon.svg', 'assets/horseshoes.svg', 'data/cn.json'];
-const tests = ['factor-recognizer.test.cjs', 'ranking.test.cjs', 'request-guard.test.cjs', 'gold-skill-map.test.cjs', 'traditional-name-map.test.cjs', 'hint-finder.test.mjs', 'hint-performance.test.mjs'];
+const tests = ['candidate-search.test.cjs', 'guide-tables.test.cjs', 'factor-recognizer.test.cjs', 'ranking.test.cjs', 'request-guard.test.cjs', 'gold-skill-map.test.cjs', 'traditional-name-map.test.cjs', 'hint-finder.test.mjs', 'hint-performance.test.mjs'];
 const updates = new Map();
 const sourceHashes = {};
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 for (const [from, to] of [
+  ['scripts/build-guide-scopes.mjs', 'scripts/build-guide-scopes.mjs'],
   ...common.map(file => [file, file]),
   ...tests.map(file => ['tests/' + file, 'tests/' + file]),
   ...assets.map(file => ['hint-finder/' + file, target + file]),
@@ -21,7 +22,16 @@ for (const [from, to] of [
 ]) {
   const bytes = await readFile(new URL(from, source));
   sourceHashes[from] = hash(bytes);
-  updates.set(to, from.startsWith('tests/hint-')
+  if (from === 'tests/candidate-search.test.cjs') {
+    // The desktop harness assumes the sidebar DOM. Android tests its own shell separately.
+    const text = bytes.toString();
+    const start = text.indexOf('const source = fs.readFileSync(');
+    const end = text.indexOf('test("page bridge aborts');
+    if (start < 0 || end <= start) throw new Error('Review PC search test boundaries');
+    updates.set(to, Buffer.from(text.slice(0, start) + text.slice(end)));
+    continue;
+  }
+  updates.set(to, (from.startsWith('tests/') || from === 'scripts/build-guide-scopes.mjs')
     ? Buffer.from(bytes.toString().replaceAll('../hint-finder/', '../app/src/main/assets/hint-finder/'))
     : bytes);
 }
@@ -51,13 +61,23 @@ if (!app.includes("$('#skill-search-button').addEventListener('click'")
 // The shared embedded layout is responsive. Keep native touch styles last.
 html = html.replace(sharedStyle, sharedStyle + '\n  <link rel="stylesheet" href="./android.css">');
 updates.set(target + 'index.html', Buffer.from(html));
+// Track the inspected upstream bytes separately from retained mobile presentation files.
+const retainedUiHashes = {};
+if (process.argv.includes('--keep-ui')) {
+  for (const file of [...assets, 'index.html'].filter(name => /\.(css|html|svg)$/.test(name))) {
+    const local = await readFile(new URL(target + file, root));
+    retainedUiHashes[file] = hash(local);
+    updates.delete(target + file);
+  }
+}
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: fileURLToPath(source), encoding: 'utf8'}).trim();
 const manifest = JSON.parse(await readFile(new URL('manifest.json', source)));
 updates.set(target + 'PROVENANCE.json', Buffer.from(JSON.stringify({
   source: 'yyahz/umamusume-seed-optimizer', revision, pcVersion: manifest.version,
   adaptation: 'Android touch styles follow the shared embedded layout; fixed-origin messaging and mobile shell remain local; test imports use Android assets',
   dataSnapshot: data.meta.snapshotAt, availableThrough: data.meta.availableThrough,
-  cards: data.cards.length, skills: data.skills.length, sourceHashes
+  cards: data.cards.length, skills: data.skills.length, sourceHashes,
+  ...(Object.keys(retainedUiHashes).length ? { retainedUiHashes } : {})
 }, null, 2) + '\n'));
 
 // Validate before writing; restore exact prior bytes if a write fails.
